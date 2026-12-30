@@ -8,12 +8,12 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.net.Uri
-import com.rawbridge.backend.config.UsbModePreference
 import com.rawbridge.backend.debug.UsbDebugLogger
 import java.io.Closeable
+import java.io.OutputStream
+import java.util.concurrent.CancellationException
 import java.io.File
 import java.io.FileOutputStream
-import kotlin.math.min
 
 internal class UsbBulkMtpClient(
     context: Context,
@@ -21,26 +21,22 @@ internal class UsbBulkMtpClient(
     private val appContext = context.applicationContext
     private val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
 
-    override fun probe(
-        device: UsbDevice,
-        preferredMode: UsbModePreference,
-    ): CameraBrowseProbeResult {
+    override fun probe(device: UsbDevice): CameraBrowseProbeResult {
         if (!usbManager.hasPermission(device)) {
             return CameraBrowseProbeResult(
                 protocolReady = false,
-                modeLabel = preferredMode.name,
                 browseBackendLabel = UsbBulkMtpProtocol.BackendLabel,
                 errorMessage = "相机已连接，但还没有 USB 访问权限。",
             )
         }
+
         return runCatching {
-            openSession(device, preferredMode).use { session ->
+            openSession(device).use { session ->
                 val protocolReady = session.storageIds.isNotEmpty() ||
                     session.deviceDescriptor.operationsSupported.isNotEmpty() ||
                     session.deviceDescriptor.model.isNotBlank()
                 CameraBrowseProbeResult(
                     protocolReady = protocolReady,
-                    modeLabel = preferredMode.name,
                     browseBackendLabel = session.backendLabel,
                     errorMessage = if (protocolReady) {
                         null
@@ -53,17 +49,13 @@ internal class UsbBulkMtpClient(
             UsbDebugLogger.e(DebugTag, "probe failed device=${device.deviceName}", error)
             CameraBrowseProbeResult(
                 protocolReady = false,
-                modeLabel = preferredMode.name,
                 browseBackendLabel = UsbBulkMtpProtocol.BackendLabel,
                 errorMessage = error.message ?: "低层 MTP 会话建立失败。",
             )
         }
     }
 
-    override fun openSession(
-        device: UsbDevice,
-        preferredMode: UsbModePreference,
-    ): CameraBrowseSession {
+    override fun openSession(device: UsbDevice): CameraBrowseSession {
         val opened = openTransport(device)
         return runCatching {
             UsbBulkMtpSession(
@@ -132,7 +124,7 @@ internal class UsbBulkMtpClient(
 
             UsbDebugLogger.d(
                 DebugTag,
-                "claim interface ok id=${usbInterface.id} class=${usbInterface.interfaceClass} subclass=${usbInterface.interfaceSubclass} protocol=${usbInterface.interfaceProtocol} bulkIn=${bulkIn.address}/packet=${bulkIn.maxPacketSize} bulkOut=${bulkOut.address}/packet=${bulkOut.maxPacketSize} interruptIn=${interruptIn?.address ?: -1}",
+                "claim interface ok id=${usbInterface.id} class=${usbInterface.interfaceClass} bulkIn=${bulkIn.address} bulkOut=${bulkOut.address} interruptIn=${interruptIn?.address ?: -1}",
             )
             return ClaimedUsbTransport(
                 usbInterface = usbInterface,
@@ -159,21 +151,6 @@ internal class UsbBulkMtpClient(
         private var sessionId: Int = 1
         private var nextTransactionId: Int = 0
         private var isClosed: Boolean = false
-        private val bulkReadScratch = ByteArray(ReadBufferSize)
-        private val containerReader = MtpContainerStreamReader(readChunk = { destination, destinationOffset, maximumLength ->
-            val requestLength = min(maximumLength, bulkReadScratch.size)
-            val read = connection.bulkTransfer(
-                claim.bulkIn,
-                bulkReadScratch,
-                requestLength,
-                TransferTimeoutMillis,
-            )
-            if (read <= 0) {
-                throw UsbTransportException("USB bulk in 读取失败，actual=$read")
-            }
-            System.arraycopy(bulkReadScratch, 0, destination, destinationOffset, read)
-            read
-        })
 
         fun initialize() {
             val deviceInfo = transact(
@@ -200,12 +177,14 @@ internal class UsbBulkMtpClient(
                 )
             }
 
-            storageIds = UsbBulkMtpProtocol.parseStorageIds(
-                transact(
-                    operationCode = UsbBulkMtpProtocol.OperationGetStorageIds,
-                    parameters = intArrayOf(),
-                ).dataPayload ?: byteArrayOf(),
-            )
+            storageIds = runCatching {
+                UsbBulkMtpProtocol.parseStorageIds(
+                    transact(
+                        operationCode = UsbBulkMtpProtocol.OperationGetStorageIds,
+                        parameters = intArrayOf(),
+                    ).dataPayload ?: byteArrayOf(),
+                )
+            }.getOrDefault(intArrayOf())
 
             UsbDebugLogger.d(
                 DebugTag,
@@ -236,24 +215,40 @@ internal class UsbBulkMtpClient(
             storageId: Int,
             parentHandle: Int,
         ): IntArray {
-            val result = transactRecoveringTransport(
-                operationCode = UsbBulkMtpProtocol.OperationGetObjectHandles,
-                parameters = intArrayOf(
-                    storageId,
-                    0,
-                    if (parentHandle == UsbBulkMtpProtocol.RootParentHandle) 0 else parentHandle,
-                ),
-            )
-            return UsbBulkMtpProtocol.parseObjectHandles(result.dataPayload ?: byteArrayOf())
+            return runCatching {
+                val result = transactRecoveringTransport(
+                    operationCode = UsbBulkMtpProtocol.OperationGetObjectHandles,
+                    parameters = intArrayOf(
+                        storageId,
+                        0,
+                        if (parentHandle == UsbBulkMtpProtocol.RootParentHandle) 0 else parentHandle,
+                    ),
+                )
+                UsbBulkMtpProtocol.parseObjectHandles(result.dataPayload ?: byteArrayOf())
+            }.getOrElse { error ->
+                UsbDebugLogger.w(
+                    DebugTag,
+                    "GetObjectHandles failed storageId=$storageId parent=$parentHandle error=${error.message.orEmpty()}",
+                )
+                intArrayOf()
+            }
         }
 
         override fun getObjectInfo(handle: Int): CameraObjectDescriptor? {
-            val result = transactRecoveringTransport(
-                operationCode = UsbBulkMtpProtocol.OperationGetObjectInfo,
-                parameters = intArrayOf(handle),
-            )
-            return UsbBulkMtpProtocol.parseObjectDescriptor(result.dataPayload ?: byteArrayOf())
-                .copy(objectHandle = handle)
+            return runCatching {
+                val result = transactRecoveringTransport(
+                    operationCode = UsbBulkMtpProtocol.OperationGetObjectInfo,
+                    parameters = intArrayOf(handle),
+                )
+                UsbBulkMtpProtocol.parseObjectDescriptor(result.dataPayload ?: byteArrayOf())
+                    .copy(objectHandle = handle)
+            }.getOrElse { error ->
+                UsbDebugLogger.w(
+                    DebugTag,
+                    "GetObjectInfo failed handle=$handle error=${error.message.orEmpty()}",
+                )
+                null
+            }
         }
 
         override fun getThumbnail(handle: Int): CameraThumbnailResult? {
@@ -276,146 +271,77 @@ internal class UsbBulkMtpClient(
             }
         }
 
+        private fun partialOperation(): Int? {
+            val operations = deviceDescriptor.operationsSupported
+            return when {
+                UsbBulkMtpProtocol.OperationGetPartialObject64 in operations -> UsbBulkMtpProtocol.OperationGetPartialObject64
+                UsbBulkMtpProtocol.OperationGetPartialObject in operations -> UsbBulkMtpProtocol.OperationGetPartialObject
+                else -> null
+            }
+        }
+
+        private fun partialParams(operation: Int, handle: Int, offset: Long, count: Int): IntArray =
+            if (operation == UsbBulkMtpProtocol.OperationGetPartialObject64) {
+                intArrayOf(handle, offset.toInt(), (offset ushr 32).toInt(), count, 0)
+            } else {
+                intArrayOf(handle, offset.toInt(), count)
+            }
+
+        override fun getOrientation(handle: Int): Int? {
+            // A preview must never fall back to fetching a complete RAW.
+            val operation = partialOperation() ?: return null
+            return try {
+                val header = transactRecoveringTransport(operation, partialParams(operation, handle, 0, 4096))
+                    .dataPayload ?: return null
+                previewOrientation(header)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                UsbDebugLogger.w(DebugTag, "Orientation unavailable handle=$handle: $error")
+                null
+            }
+        }
+
+        // Only one transaction can use the claimed USB endpoints at a time.
+        private var checkTransfer: () -> Unit = {}
+
         override fun readObjectToFile(
             handle: Int,
-            expectedSizeBytes: Long?,
+            expectedSizeBytes: Long,
             target: File,
+            checkActive: () -> Unit,
         ): CameraReadResult {
-            target.parentFile?.mkdirs()
-            val normalizedExpectedSizeBytes = normalizeExpectedObjectSize(expectedSizeBytes)
-            val supportsPartial64 = deviceDescriptor.operationsSupported
-                .any { it == UsbBulkMtpProtocol.OperationGetPartialObject64 }
-            val supportsPartial32 = deviceDescriptor.operationsSupported
-                .any { it == UsbBulkMtpProtocol.OperationGetPartialObject }
-
-            return runCatching {
-                val result = when {
-                    supportsPartial64 -> readObjectToFileViaPartial64(
-                        handle = handle,
-                        expectedSizeBytes = normalizedExpectedSizeBytes,
-                        target = target,
-                    )
-                    supportsPartial32 -> readObjectToFileViaPartial32(
-                        handle = handle,
-                        expectedSizeBytes = normalizedExpectedSizeBytes,
-                        target = target,
-                    )
-                    else -> readObjectToFileViaFullObject(
-                        handle = handle,
-                        expectedSizeBytes = normalizedExpectedSizeBytes,
-                        target = target,
-                    )
-                }
-                requireExpectedObjectSize(
-                    expectedSizeBytes = normalizedExpectedSizeBytes,
-                    actualSizeBytes = result.bytesRead,
-                )
-                result
-            }.recoverCatching { error ->
-                UsbDebugLogger.w(
-                    DebugTag,
-                    "primary object read failed handle=$handle reason=${error.message.orEmpty()} fallback=GetObject",
-                )
-                if (supportsPartial64 || supportsPartial32) {
-                    reopenTransport()
-                }
-                readObjectToFileViaFullObject(
-                    handle = handle,
-                    expectedSizeBytes = normalizedExpectedSizeBytes,
-                    target = target,
-                )
-            }.getOrElse { error ->
-                target.delete()
-                throw error
-            }
-        }
-
-        private fun readObjectToFileViaPartial64(
-            handle: Int,
-            expectedSizeBytes: Long?,
-            target: File,
-        ): CameraReadResult {
-            var offset = 0L
-            var totalBytesRead = 0L
-            val chunkSize = DefaultReadChunkSize.toLong()
-            FileOutputStream(target).use { output ->
-                while (true) {
-                    val requestBytes = expectedSizeBytes?.let { expected ->
-                        min(chunkSize, (expected - offset).coerceAtLeast(0L))
-                    } ?: chunkSize
-                    if (requestBytes <= 0L) break
-
-                    val response = transact(
-                        operationCode = UsbBulkMtpProtocol.OperationGetPartialObject64,
-                        parameters = buildPartialObject64Parameters(
-                            handle = handle,
-                            offset = offset,
-                            maximumBytes = requestBytes.toInt(),
-                        ),
-                    )
-                    val payload = response.dataPayload ?: byteArrayOf()
-                    if (payload.isEmpty()) break
-
-                    output.write(payload)
-                    totalBytesRead += payload.size
-                    offset += payload.size
-
-                    if (payload.size.toLong() < requestBytes) break
-                    if (expectedSizeBytes != null && totalBytesRead >= expectedSizeBytes) break
-                }
-            }
-            return CameraReadResult(
-                bytesRead = totalBytesRead,
-                operationLabel = "GetPartialObject64",
-            )
-        }
-
-        private fun readObjectToFileViaPartial32(
-            handle: Int,
-            expectedSizeBytes: Long?,
-            target: File,
-        ): CameraReadResult {
-            var offset = 0L
-            var totalBytesRead = 0L
-            val chunkSize = DefaultReadChunkSize.toLong()
-            FileOutputStream(target).use { output ->
-                while (true) {
-                    val requestBytes = expectedSizeBytes?.let { expected ->
-                        min(chunkSize, (expected - offset).coerceAtLeast(0L))
-                    } ?: chunkSize
-                    if (requestBytes <= 0L) break
-                    if (requestBytes > 0xFFFF_FFFFL) {
-                        error("GetPartialObject 不支持超过 UInt32 的分块")
+            checkTransfer = checkActive
+            try {
+                checkActive()
+                val partial = partialOperation()
+                if (partial != null) {
+                    try {
+                        val size = FileOutputStream(target).use { output ->
+                            readChunks(expectedSizeBytes, PartialChunkSize, output, checkActive) { offset, count ->
+                                val params = partialParams(partial, handle, offset, count)
+                                transact(partial, params).dataPayload ?: byteArrayOf()
+                            }
+                        }
+                        return CameraReadResult(size, UsbBulkMtpProtocol.operationLabel(partial))
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        checkActive()
+                        UsbDebugLogger.w(DebugTag, "partial read failed handle=$handle fallback=GetObject: $error")
+                        reopenTransport()
                     }
-
-                    val response = transact(
-                        operationCode = UsbBulkMtpProtocol.OperationGetPartialObject,
-                        parameters = intArrayOf(
-                            handle,
-                            toPartialObjectOffset(offset),
-                            requestBytes.toInt(),
-                        ),
-                    )
-                    val payload = response.dataPayload ?: byteArrayOf()
-                    if (payload.isEmpty()) break
-
-                    output.write(payload)
-                    totalBytesRead += payload.size
-                    offset += payload.size
-
-                    if (payload.size.toLong() < requestBytes) break
-                    if (expectedSizeBytes != null && totalBytesRead >= expectedSizeBytes) break
                 }
+                checkActive()
+                return readObjectToFileViaFullObject(handle, target).also {
+                    verifyObjectSize(expectedSizeBytes, it.bytesRead)
+                }
+            } finally {
+                checkTransfer = {}
             }
-            return CameraReadResult(
-                bytesRead = totalBytesRead,
-                operationLabel = "GetPartialObject",
-            )
         }
 
         private fun readObjectToFileViaFullObject(
             handle: Int,
-            expectedSizeBytes: Long?,
             target: File,
         ): CameraReadResult {
             val transactionId = nextTransactionId + 1
@@ -434,35 +360,21 @@ internal class UsbBulkMtpClient(
 
             FileOutputStream(target).use { output ->
                 while (responseCode == null) {
-                    val header = containerReader.readHeader()
-                    if (header.type != UsbBulkMtpProtocol.ContainerTypeEvent) {
-                        requireExpectedMtpTransaction(
-                            header = header,
-                            transactionId = transactionId,
-                            expectedDataOperation = UsbBulkMtpProtocol.OperationGetObject,
-                        )
-                    }
-                    when (header.type) {
-                        UsbBulkMtpProtocol.ContainerTypeData -> {
-                            totalBytesRead += containerReader.copyPayloadTo(header, output)
-                        }
+                    val packet = readContainerPacket(transactionId, UsbBulkMtpProtocol.OperationGetObject, output)
+                    when (packet.header.type) {
+                        UsbBulkMtpProtocol.ContainerTypeData -> totalBytesRead += packet.header.length - 12
 
                         UsbBulkMtpProtocol.ContainerTypeResponse -> {
-                            responseCode = header.code
-                            responseParameters = UsbBulkMtpProtocol.parseResponseParameters(
-                                containerReader.readPayload(header),
-                            )
+                            responseCode = packet.header.code
+                            responseParameters = UsbBulkMtpProtocol.parseResponseParameters(packet.payload)
                         }
 
                         UsbBulkMtpProtocol.ContainerTypeEvent -> {
-                            containerReader.readPayload(header)
                             UsbDebugLogger.d(
                                 DebugTag,
-                                "mtp event code=${UsbBulkMtpProtocol.responseLabel(header.code)} tx=${header.transactionId}",
+                                "mtp event code=${UsbBulkMtpProtocol.responseLabel(packet.header.code)} tx=${packet.header.transactionId}",
                             )
                         }
-
-                        else -> containerReader.readPayload(header)
                     }
                 }
             }
@@ -482,10 +394,6 @@ internal class UsbBulkMtpClient(
                     transactionId = transactionId,
                 )
             }
-            requireExpectedObjectSize(
-                expectedSizeBytes = expectedSizeBytes,
-                actualSizeBytes = totalBytesRead,
-            )
             return CameraReadResult(
                 bytesRead = totalBytesRead,
                 operationLabel = "GetObject",
@@ -495,7 +403,6 @@ internal class UsbBulkMtpClient(
         private fun reopenTransport() {
             runCatching { connection.releaseInterface(claim.usbInterface) }
             runCatching { connection.close() }
-            containerReader.reset()
 
             val reopened = runCatching {
                 openTransport(device)
@@ -575,14 +482,7 @@ internal class UsbBulkMtpClient(
             var responseParameters = intArrayOf()
 
             while (responseCode == null) {
-                val packet = readContainerPacket()
-                if (packet.header.type != UsbBulkMtpProtocol.ContainerTypeEvent) {
-                    requireExpectedMtpTransaction(
-                        header = packet.header,
-                        transactionId = transactionId,
-                        expectedDataOperation = operationCode,
-                    )
-                }
+                val packet = readContainerPacket(transactionId, operationCode)
                 when (packet.header.type) {
                     UsbBulkMtpProtocol.ContainerTypeData -> dataPayload = packet.payload
                     UsbBulkMtpProtocol.ContainerTypeResponse -> {
@@ -625,37 +525,26 @@ internal class UsbBulkMtpClient(
         }
 
         private fun writeBulkOut(bytes: ByteArray) {
-            var offset = 0
-            while (offset < bytes.size) {
-                val remaining = bytes.size - offset
-                val chunk = if (offset == 0) bytes else bytes.copyOfRange(offset, bytes.size)
-                val written = connection.bulkTransfer(
-                    claim.bulkOut,
-                    chunk,
-                    remaining,
-                    TransferTimeoutMillis,
+            checkTransfer()
+            val written = connection.bulkTransfer(
+                claim.bulkOut,
+                bytes,
+                bytes.size,
+                TransferTimeoutMillis,
+            )
+            if (written != bytes.size) {
+                throw UsbTransportException(
+                    "USB bulk out 写入失败，expected=${bytes.size} actual=$written",
                 )
-                if (written <= 0 || written > remaining) {
-                    throw UsbTransportException(
-                        "USB bulk out 写入失败，expected=$remaining actual=$written total=${bytes.size}",
-                    )
-                }
-                if (written < remaining) {
-                    UsbDebugLogger.w(
-                        DebugTag,
-                        "usb bulk out short write endpoint=${claim.bulkOut.address} expected=$remaining actual=$written total=${bytes.size}",
-                    )
-                }
-                offset += written
             }
         }
 
-        private fun readContainerPacket(): MtpPacket {
-            val header = containerReader.readHeader()
-            return MtpPacket(
-                header = header,
-                payload = containerReader.readPayload(header),
-            )
+        private fun readContainerPacket(
+            transactionId: Int,
+            operationCode: Int,
+            destination: OutputStream? = null,
+        ): MtpPacket = readMtpPacket(transactionId, operationCode, destination, checkTransfer) { buffer, count ->
+            connection.bulkTransfer(claim.bulkIn, buffer, count, TransferTimeoutMillis)
         }
 
         private fun logTransaction(
@@ -722,11 +611,6 @@ internal class UsbBulkMtpClient(
         val interruptIn: UsbEndpoint?,
     )
 
-    private data class MtpPacket(
-        val header: MtpContainerHeader,
-        val payload: ByteArray,
-    )
-
     private data class MtpOperationResult(
         val operationCode: Int,
         val transactionId: Int,
@@ -738,14 +622,8 @@ internal class UsbBulkMtpClient(
     private companion object {
         const val DebugTag = "RawBridgeUsbDebug"
         const val TransferTimeoutMillis = 4_000
-        const val ReadBufferSize = 16 * 1024
-        const val DefaultReadChunkSize = 512 * 1024
     }
 }
-
-private class UsbTransportException(
-    detailMessage: String,
-) : IllegalStateException(detailMessage)
 
 private fun Throwable.isTransportFailure(): Boolean {
     return this is UsbTransportException ||

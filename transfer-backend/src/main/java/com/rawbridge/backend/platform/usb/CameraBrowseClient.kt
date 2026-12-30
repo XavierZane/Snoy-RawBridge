@@ -1,12 +1,10 @@
 package com.rawbridge.backend.platform.usb
 
 import android.hardware.usb.UsbDevice
-import com.rawbridge.backend.config.UsbModePreference
 import java.io.File
 
 internal data class CameraBrowseProbeResult(
     val protocolReady: Boolean,
-    val modeLabel: String,
     val browseBackendLabel: String,
     val errorMessage: String? = null,
 )
@@ -77,23 +75,20 @@ internal interface CameraBrowseSession : AutoCloseable {
 
     fun getThumbnail(handle: Int): CameraThumbnailResult?
 
+    fun getOrientation(handle: Int): Int?
+
     fun readObjectToFile(
         handle: Int,
-        expectedSizeBytes: Long?,
+        expectedSizeBytes: Long,
         target: File,
+        checkActive: () -> Unit,
     ): CameraReadResult
 
     override fun close()
 }
 
 internal interface CameraBrowseClient {
-    fun probe(
-        device: UsbDevice,
-        preferredMode: UsbModePreference,
-    ): CameraBrowseProbeResult
+    fun probe(device: UsbDevice): CameraBrowseProbeResult
 
-    fun openSession(
-        device: UsbDevice,
-        preferredMode: UsbModePreference,
-    ): CameraBrowseSession
+    fun openSession(device: UsbDevice): CameraBrowseSession
 }

@@ -1,116 +1,55 @@
 <div align="center">
-  <p>
-    <img
-      src="./icon.svg"
-      alt="Snoy-RawBridge icon"
-      width="132"
-      style="border-radius: 50%;"
-    />
-  </p>
-  <h1>Snoy-RawBridge</h1>
-  <p>
-    <a href="./README_EN.md">English</a> |
-    <a href="./README.md">简体中文</a>
-  </p>
+  <img src="./icon.svg" alt="Sony RAWBridge" width="112" />
+  <h1>Sony RAWBridge</h1>
+  <a href="./README.md">简体中文</a> · <a href="./README_EN.md">English</a>
 </div>
 
-Snoy-RawBridge 是一个面向索尼相机的 Android 有线传图应用，支持先浏览缩略图，再按需导入选中的 RAW / JPEG 原文件。
+Sony RAWBridge 让你在 Android 手机上浏览索尼相机里的照片，选好后再通过 USB 导入 RAW 和 JPEG 原片。浏览和导入只使用 **MTP**，无需联网。已在 Sony α7 III（ILCE-7M3）上验证有线浏览和 RAW 导入。
 
-它围绕有线工作流设计：缩略图优先浏览、MTP 作为唯一传输路径，同时避免把整张存储卡完整镜像到手机。
-
-## 项目简介
-
-Snoy-RawBridge 面向希望在 Android 手机上直接浏览相机内容、并按需导入原片的用户。
-
-它不是先把整卡内容全部复制到本地，而是先建立 USB 浏览会话，在相机侧枚举媒体对象，展示缩略图或内嵌预览，只有在用户明确选择后才传输原始文件。
-
-整个流程更像一个系统工具：
-- 接上相机
-- 浏览卡内内容
-- 挑选真正需要的照片
-- 再导入原始文件
-
-## 核心特性
-
-- 面向 Android USB Host / OTG 的有线 USB 工作流
-- 适配索尼相机场景的浏览与导入体验
-- 仅支持 MTP 传输模式
-- RAW / JPEG 缩略图优先浏览
-- 支持多选、筛选和批量导入
-- 支持导入进度、停止导入和历史记录
-- 支持保存目录配置、按日期建目录、RAW / JPEG 分目录
-- 会话缩略图缓存随断开或结束自动清理
-- 支持浅色、深色、跟随系统三种主题
-
-## 工作方式
-
-- App 通过 Android USB Host API 检测并连接相机。
-- 获得 USB 权限后，探测当前可用的浏览模式。
-- 先在相机侧枚举媒体对象，而不是把整张卡完整复制到手机。
-- 优先显示 JPEG 缩略图或 RAW 内嵌预览。
-- 只有用户选中并点击导入后，才会拉取原始 RAW / JPEG 文件。
-- 导入后的文件通过 MediaStore 写入，因此可在系统相册和文件管理器中直接看到。
+**[下载 1.1.0 正式版 APK](https://github.com/XavierZane/Snoy-RawBridge/releases/download/v1.1.0/Sony-RAWBridge-1.1.0.apk)** · [使用文档](使用文档.md) · [更新说明](RELEASE_NOTES_v1.1.0.md) · [反馈问题](https://github.com/XavierZane/Snoy-RawBridge/issues)
 
 ## 快速开始
 
-运行要求：
-- Android 8.0 及以上（`minSdk 26`）
-- 手机支持 USB Host / OTG
-- 相机通过可传输数据的 USB 线连接手机
+1. 准备支持 USB Host / OTG 的 Android 8.0 及以上手机和一根可传数据的 USB 线。
+2. 在**相机**上将 USB 连接模式设为 **MTP**，连接手机，打开应用并允许 USB 访问。手机端自动检测，默认配置即可浏览。
+3. 在主页轻点照片查看预览。点右上角的多选图标，勾选照片，点「已选 X 张」核对，再点「导入所选」。
+4. 在「记录」查看结果和保存路径。默认按导入日期和格式存放，例如 `Pictures/RAWBridge/2026-12-31/RAW/`。
 
-构建 Debug：
+## 功能与限制
+
+| 功能 | 当前行为 |
+| --- | --- |
+| 图库 | 每行 2、3 或 5 张，默认 3 张，记住上次选择。按全部、RAW、JPEG 或已选筛选。 |
+| 预览 | 点按全屏，双击或双指缩放，放大后可拖动。清晰度取决于相机提供的缩略图。 |
+| 拍摄方向 | 预览缺少方向标记时，尝试读取原片开头的 4 KB。无法读取时维持原预览方向。 |
+| 选片 | 支持逐张勾选、全选当前筛选结果、跨格式查看已选和完成多选后继续预览。 |
+| 导入 | 仅在确认导入后传输完整原片。显示批次进度、成功和失败数，可停止导入。保存时遇到同名文件会另取文件名。 |
+| 记录 | 可筛选最近 100 条文件记录，展开查看保存路径或失败原因。清空记录会保留已保存的照片。 |
+| 缓存 | 浏览过的缩略图默认跨连接保留。可查看占用、手动清除或开启断开后清理。格式化存储卡后若复用文件名，请手动清理一次。 |
+| 配置 | 可更改保存目录、日期归档、格式分目录和缓存策略，主题可跟随系统或选择浅色、深色。 |
+
+重连仍需读取相机目录，扫描期间会逐步显示照片。缓存不能单独作为离线图库。当前不支持视频导入、无线传输或远程拍摄。Android 10 及以上使用 MediaStore 保存，Android 8–9 使用应用专属外部图片目录。部分相册无法显示 RAW，可在「记录」中核对文件路径。
+
+## 本地开发
+
+使用 JDK 17、Android SDK 36 和项目内的 Gradle Wrapper。Windows 下连接调试设备后可运行以下命令。macOS 和 Linux 使用 `./gradlew` 并将路径分隔符改为 `/`。
 
 ```powershell
-.\gradlew.bat assembleDebug
-```
-
-构建 Release：
-
-```powershell
-.\gradlew.bat :app:assembleRelease
-.\gradlew.bat :app:bundleRelease
-```
-
-安装到手机：
-
-```powershell
+.\gradlew.bat :app:assembleDebug
 adb install -r app\build\outputs\apk\debug\app-debug.apk
-adb install -r app\build\outputs\apk\release\app-release.apk
+.\gradlew.bat :app:testDebugUnitTest :transfer-backend:testDebugUnitTest :app:lintDebug :transfer-backend:lintDebug
 ```
 
-## 文档
+- Debug 包名为 `com.rawbridge.app.debug`，正式包名为 `com.rawbridge.app`。更新同一包名需要相同签名。
+- 运行 `.\gradlew.bat :app:connectedDebugAndroidTest` 在已解锁的测试设备上执行界面测试。
+- 运行 `.\gradlew.bat :app:assembleRelease :app:bundleRelease` 构建 APK 和 AAB。正式签名需要本地 `keystore.properties` 和对应密钥库。未配置时只生成未签名的发布包。
 
-- [使用文档.md](使用文档.md)
+## 代码结构
 
-## 技术栈
+- `app/` 包含 Kotlin、Jetpack Compose、Material 3 界面，使用 Coil 显示预览，使用 DataStore 保存界面偏好。
+- `transfer-backend/` 通过 Android USB Host 和 USB Bulk 实现 MTP 会话，负责目录扫描、预览缓存、前台导入服务、媒体保存及 Room 历史记录。
+- `gradle/` 包含构建工具和依赖版本目录。`icon.svg` 为图标源文件。
 
-- Kotlin
-- Jetpack Compose
-- Material 3
-- Android USB Host API
-- MTP 浏览与导入链路
-- Room
-- DataStore
-- Coil
+## 项目与许可
 
-## 项目结构
-
-```text
-app/                前端 UI 与页面交互
-transfer-backend/   USB 会话、文件枚举、导入、历史、设置
-gradle/             Gradle Wrapper 与版本目录
-icon.svg            图标源文件
-```
-
-## 兼容性说明
-
-- MTP 是当前唯一支持且默认推荐的传输模式。
-- 大容量存储卡下，完整图库加载速度仍会受到相机端枚举速度影响，即使当前已经支持缩略图增量出图。
-
-## 作者
-
-- GitHub: [XavierZane / Snoy-RawBridge](https://github.com/XavierZane/Snoy-RawBridge)
-
-## 许可证
-
-本项目基于 Apache License 2.0 开源，详见 [LICENSE](LICENSE)。
+[XavierZane / Snoy-RawBridge](https://github.com/XavierZane/Snoy-RawBridge) 使用 [Apache License 2.0](LICENSE)。

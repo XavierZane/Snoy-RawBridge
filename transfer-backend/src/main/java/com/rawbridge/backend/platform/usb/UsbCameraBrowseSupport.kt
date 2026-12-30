@@ -3,7 +3,6 @@ package com.rawbridge.backend.platform.usb
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
-import com.rawbridge.backend.config.UsbModePreference
 
 internal fun UsbManager.selectRawBridgeCameraDevice(
     requirePermission: Boolean = false,
@@ -13,13 +12,6 @@ internal fun UsbManager.selectRawBridgeCameraDevice(
         .firstOrNull { device ->
             (!requirePermission || hasPermission(device)) && device.looksLikeCameraDevice()
         }
-}
-
-internal fun UsbManager.buildModeLabel(
-    device: UsbDevice,
-    preferredMode: UsbModePreference,
-): String {
-    return UsbModePreference.MTP.name
 }
 
 private fun UsbDevice.looksLikeCameraDevice(): Boolean {
@@ -38,7 +30,6 @@ private fun UsbDevice.looksLikeCameraDevice(): Boolean {
         text.contains("camera", ignoreCase = true) ||
         text.contains("mtp", ignoreCase = true)
 }
-
 
 private fun UsbDevice.buildDescriptorText(): String {
     return buildString {

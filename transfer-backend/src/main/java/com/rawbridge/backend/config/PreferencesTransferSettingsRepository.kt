@@ -22,7 +22,7 @@ internal class PreferencesTransferSettingsRepository(
 
     override suspend fun save(settings: ReceiverSettings) {
         appContext.receiverSettingsDataStore.edit { prefs ->
-            prefs[Keys.UsbModePreference] = settings.usbModePreference.name
+            prefs.remove(Keys.LegacyUsbMode)
             prefs[Keys.SaveRoot] = settings.saveRoot
             prefs[Keys.AutoCreateDateFolder] = settings.autoCreateDateFolder
             prefs[Keys.SplitRawAndJpeg] = settings.splitRawAndJpeg
@@ -37,9 +37,6 @@ internal class PreferencesTransferSettingsRepository(
     private fun mapPreferences(preferences: Preferences): ReceiverSettings {
         val defaults = ReceiverSettings()
         return ReceiverSettings(
-            usbModePreference = preferences[Keys.UsbModePreference]
-                ?.let { stored -> UsbModePreference.entries.firstOrNull { it.name == stored } }
-                ?: defaults.usbModePreference,
             saveRoot = preferences[Keys.SaveRoot] ?: defaults.saveRoot,
             autoCreateDateFolder = preferences[Keys.AutoCreateDateFolder] ?: defaults.autoCreateDateFolder,
             splitRawAndJpeg = preferences[Keys.SplitRawAndJpeg] ?: defaults.splitRawAndJpeg,
@@ -49,7 +46,7 @@ internal class PreferencesTransferSettingsRepository(
     }
 
     private object Keys {
-        val UsbModePreference = stringPreferencesKey("usb_mode_preference")
+        val LegacyUsbMode = stringPreferencesKey("usb_mode_preference")
         val SaveRoot = stringPreferencesKey("save_root")
         val AutoCreateDateFolder = booleanPreferencesKey("auto_create_date_folder")
         val SplitRawAndJpeg = booleanPreferencesKey("split_raw_and_jpeg")

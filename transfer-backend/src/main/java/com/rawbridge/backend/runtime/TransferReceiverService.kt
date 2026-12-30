@@ -6,13 +6,13 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.rawbridge.backend.TransferBackendGraph
 import com.rawbridge.backend.config.ReceiverSettings
 import com.rawbridge.backend.debug.UsbDebugLogger
 import com.rawbridge.backend.history.SessionLifecycleStatus
+import com.rawbridge.backend.platform.MTP_MODE
 import com.rawbridge.backend.platform.UsbConnectionSnapshot
 import com.rawbridge.backend.platform.usb.UsbImportSessionEvent
 import com.rawbridge.backend.platform.usb.UsbImportSessionStartRequest
@@ -20,6 +20,7 @@ import com.rawbridge.backend.platform.usb.UsbImportSessionState
 import com.rawbridge.backend.storage.SaveIncomingFileRequest
 import java.io.File
 import java.time.Instant
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,24 +36,19 @@ class TransferReceiverService : Service() {
     private val graph by lazy { TransferBackendGraph.services(applicationContext) }
 
     private var stateJob: Job? = null
-    private var eventJob: Job? = null
     private var usbSnapshotJob: Job? = null
-    private var catalogJob: Job? = null
 
+    private var stopping = false
     private var activeSettings: ReceiverSettings? = null
     private var sessionTracker: TransferSessionTracker? = null
     private var pendingImportCaptureIds: List<String>? = null
-    private var lastObservedState: UsbImportSessionState = UsbImportSessionState.Stopped
     private var pendingStoppedRuntimeState: ReceiverRuntimeState? = null
-    private var shouldFinalizeCompletedSession: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
         observeSessionState()
-        observeSessionEvents()
         observeUsbSnapshots()
-        observeCatalog()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -71,9 +67,7 @@ class TransferReceiverService : Service() {
 
     override fun onDestroy() {
         stateJob?.cancel()
-        eventJob?.cancel()
         usbSnapshotJob?.cancel()
-        catalogJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -81,16 +75,6 @@ class TransferReceiverService : Service() {
     private fun observeSessionState() {
         stateJob = serviceScope.launch {
             graph.usbImportSessionEngine.state.collectLatest { state ->
-                val previousState = lastObservedState
-                lastObservedState = state
-
-                if (previousState is UsbImportSessionState.Importing &&
-                    state is UsbImportSessionState.Ready
-                ) {
-                    shouldFinalizeCompletedSession = true
-                    maybeFinalizeCompletedSession()
-                }
-
                 if (state is UsbImportSessionState.Error) {
                     finalizeActiveSession(
                         status = SessionLifecycleStatus.Failed,
@@ -111,19 +95,7 @@ class TransferReceiverService : Service() {
                 publishRuntimeState(runtimeState)
 
                 if (state is UsbImportSessionState.Ready) {
-                    consumePendingImportIfReady()
-                    maybeFinalizeCompletedSession()
-                }
-            }
-        }
-    }
-
-    private fun observeSessionEvents() {
-        eventJob = serviceScope.launch {
-            graph.usbImportSessionEngine.events.collect { event ->
-                when (event) {
-                    is UsbImportSessionEvent.FileImported -> persistImportedFile(event)
-                    is UsbImportSessionEvent.FileImportFailed -> persistFailedImport(event)
+                    serviceScope.launch { consumePendingImportIfReady() }
                 }
             }
         }
@@ -131,22 +103,24 @@ class TransferReceiverService : Service() {
 
     private fun observeUsbSnapshots() {
         usbSnapshotJob = serviceScope.launch {
-            graph.usbConnectionMonitor.snapshots.collectLatest { snapshot ->
+            graph.usbConnectionMonitor.snapshots.collect { snapshot ->
                 val currentState = graph.usbImportSessionEngine.state.value
                 if (snapshot.isReadyToBrowse) {
                     if (currentState is UsbImportSessionState.Ready &&
                         graph.usbImportSessionEngine.catalog.value.isEmpty()
                     ) {
                         graph.usbImportSessionEngine.refreshCatalog()
-                        consumePendingImportIfReady()
+                        serviceScope.launch { consumePendingImportIfReady() }
                     }
-                    return@collectLatest
+                    return@collect
                 }
 
                 if (currentState is UsbImportSessionState.Stopped) {
-                    return@collectLatest
+                    return@collect
                 }
 
+                if (stopping) return@collect
+                stopping = true
                 pendingImportCaptureIds = null
                 val hadActiveBatch = sessionTracker != null
                 val terminalState = ReceiverRuntimeState(
@@ -160,6 +134,8 @@ class TransferReceiverService : Service() {
                     message = snapshot.unavailableMessage(),
                 )
 
+                pendingStoppedRuntimeState = terminalState
+                graph.usbImportSessionEngine.stop()
                 if (hadActiveBatch) {
                     finalizeActiveSession(
                         status = SessionLifecycleStatus.Failed,
@@ -167,24 +143,8 @@ class TransferReceiverService : Service() {
                     )
                 }
 
-                pendingStoppedRuntimeState = terminalState
-                graph.usbImportSessionEngine.stop()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
-            }
-        }
-    }
-
-    private fun observeCatalog() {
-        catalogJob = serviceScope.launch {
-            graph.usbImportSessionEngine.catalog.collect { catalog ->
-                if (catalog.isNotEmpty() && pendingImportCaptureIds != null) {
-                    UsbDebugLogger.d(
-                        DebugTag,
-                        "catalog published count=${catalog.size} action=consumePendingImport",
-                    )
-                    consumePendingImportIfReady()
-                }
             }
         }
     }
@@ -211,8 +171,9 @@ class TransferReceiverService : Service() {
 
     private fun stopReceiver() {
         serviceScope.launch {
+            if (stopping) return@launch
+            stopping = true
             pendingImportCaptureIds = null
-            finalizeActiveSession(status = SessionLifecycleStatus.Cancelled)
 
             pendingStoppedRuntimeState = ReceiverRuntimeState(
                 status = ReceiverServiceStatus.Stopped,
@@ -222,6 +183,7 @@ class TransferReceiverService : Service() {
             )
 
             graph.usbImportSessionEngine.stop()
+            finalizeActiveSession(status = SessionLifecycleStatus.Cancelled)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -294,7 +256,7 @@ class TransferReceiverService : Service() {
                         "service importSelected state=Ready action=consumePending",
                     )
                     pendingImportCaptureIds = captureIds
-                    consumePendingImportIfReady()
+                    serviceScope.launch { consumePendingImportIfReady() }
                 }
 
                 is UsbImportSessionState.Importing -> {
@@ -324,17 +286,18 @@ class TransferReceiverService : Service() {
 
         val startingState = ReceiverRuntimeState(
             status = ReceiverServiceStatus.Starting,
-            usbModeLabel = settings.usbModePreference.name,
+            usbModeLabel = MTP_MODE,
             message = "\u6b63\u5728\u542f\u52a8 USB \u4f1a\u8bdd\u2026",
         )
         TransferRuntimeBus.publish(startingState)
         startForeground(NotificationId, buildNotification(startingState))
         UsbDebugLogger.d(
             DebugTag,
-            "ensureReceiverSessionStarted mode=${settings.usbModePreference.name}",
+            "ensureReceiverSessionStarted mode=$MTP_MODE",
         )
 
-        val snapshot = graph.usbConnectionMonitor.refresh(settings.usbModePreference)
+        val snapshot = graph.usbConnectionMonitor.current().takeIf { it.isReadyToBrowse }
+            ?: graph.usbConnectionMonitor.refresh()
         if (!snapshot.isReadyToBrowse) {
             publishRuntimeState(
                 ReceiverRuntimeState(
@@ -360,6 +323,7 @@ class TransferReceiverService : Service() {
     }
 
     private suspend fun consumePendingImportIfReady() {
+        if (stopping || sessionTracker != null) return
         val pendingIds = pendingImportCaptureIds ?: return
         if (graph.usbImportSessionEngine.state.value !is UsbImportSessionState.Ready) {
             UsbDebugLogger.d(
@@ -369,20 +333,17 @@ class TransferReceiverService : Service() {
             return
         }
 
-        val catalogIds = graph.usbImportSessionEngine.catalog.value
-            .map { it.id }
-            .toSet()
-        if (catalogIds.isEmpty()) {
+        if (graph.usbImportSessionEngine.catalog.value.isEmpty()) {
             UsbDebugLogger.d(
                 DebugTag,
-                "consumePendingImportIfReady catalog-empty action=waitForBackgroundScan",
+                "consumePendingImportIfReady catalog-empty action=refreshCatalog",
             )
-            return
+            graph.usbImportSessionEngine.refreshCatalog()
         }
 
-        val importIds = pendingIds
-            .distinct()
-            .filter { it in graph.usbImportSessionEngine.catalog.value.map { item -> item.id }.toSet() }
+        val available = graph.usbImportSessionEngine.catalog.value.mapTo(hashSetOf()) { it.id }
+        val importIds = pendingIds.distinct().filter { it in available }
+        if (stopping || pendingImportCaptureIds !== pendingIds) return
         pendingImportCaptureIds = null
 
         if (importIds.isEmpty()) {
@@ -390,9 +351,9 @@ class TransferReceiverService : Service() {
                 DebugTag,
                 "consumePendingImportIfReady no-valid-ids pending=${pendingIds.joinToString(prefix = "[", postfix = "]")}",
             )
-            recordRejectedImport(
-                captureIds = pendingIds,
-                reason = "所选文件已不在当前相机图库中，请重新扫描后再试。",
+            UsbDebugLogger.e(
+                DebugTag,
+                "import aborted because selected items are missing from current camera catalog",
             )
             return
         }
@@ -401,118 +362,61 @@ class TransferReceiverService : Service() {
             DebugTag,
             "consumePendingImportIfReady importIds=${importIds.joinToString(prefix = "[", postfix = "]")}",
         )
-        val settings = activeSettings ?: graph.settingsRepository.current().also { activeSettings = it }
-        val tracker = TransferSessionTracker(settings = settings).apply {
-            startBatch(importIds.size)
-        }
-        shouldFinalizeCompletedSession = false
+        val settings = activeSettings ?: graph.settingsRepository.current()
+        if (stopping || sessionTracker != null) return
+        val tracker = TransferSessionTracker(settings = settings).apply { startBatch(importIds.size) }
         sessionTracker = tracker
-        graph.historyRepository.upsertSession(tracker.runningSession())
-        graph.usbImportSessionEngine.importSelected(importIds)
-    }
-
-    private suspend fun recordRejectedImport(
-        captureIds: List<String>,
-        reason: String,
-    ) {
-        val settings = activeSettings ?: graph.settingsRepository.current().also { activeSettings = it }
-        val tracker = TransferSessionTracker(settings = settings).apply {
-            startBatch(captureIds.size)
-        }
-        graph.historyRepository.upsertSession(tracker.runningSession())
-        captureIds.forEach { captureId ->
-            graph.historyRepository.appendRecord(
-                tracker.recordFailure(
-                    UsbImportSessionEvent.FileImportFailed(
-                        captureId = captureId,
-                        fileName = null,
-                        reason = reason,
-                    ),
-                ),
-            )
-        }
-        finalizeTracker(
-            tracker = tracker,
-            status = SessionLifecycleStatus.Failed,
-            lastErrorMessage = reason,
-        )
-        UsbDebugLogger.e(DebugTag, "import rejected: $reason")
-    }
-
-    private suspend fun persistImportedFile(event: UsbImportSessionEvent.FileImported) {
-        val tracker = sessionTracker ?: return
-        val stagingFile = File(event.stagingPath)
-
         try {
-            UsbDebugLogger.d(
-                DebugTag,
-                "persist imported file start captureId=${event.captureId} file=${event.fileName} staging=${event.stagingPath}",
-            )
-            val savedFile = graph.incomingFileStore.saveIncomingFile(
+            graph.historyRepository.upsertSession(tracker.runningSession())
+            if (stopping) return
+            graph.usbImportSessionEngine.importSelected(importIds) { event, checkActive ->
+                val record = when (event) {
+                    is UsbImportSessionEvent.FileImportFailed -> tracker.recordFailure(event)
+                    is UsbImportSessionEvent.FileImported -> persistImportedFile(tracker, event, checkActive)
+                }
+                graph.historyRepository.recordProgress(tracker.runningSession(), record)
+            }
+            if (!stopping && tracker === sessionTracker) {
+                if (tracker.completedCount() == importIds.size) {
+                    finalizeActiveSession(SessionLifecycleStatus.Completed)
+                } else {
+                    finalizeActiveSession(SessionLifecycleStatus.Failed, "导入未完成")
+                }
+            }
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            UsbDebugLogger.e(DebugTag, "import batch failed", error)
+            if (!stopping) finalizeActiveSession(SessionLifecycleStatus.Failed, error.message)
+        }
+    }
+
+    private suspend fun persistImportedFile(
+        tracker: TransferSessionTracker,
+        event: UsbImportSessionEvent.FileImported,
+        checkActive: () -> Unit,
+    ) = try {
+        val saved = File(event.stagingPath).inputStream().use { source ->
+            graph.incomingFileStore.saveIncomingFile(
                 request = SaveIncomingFileRequest(
                     settings = tracker.settings,
                     originalFileName = event.fileName,
                     mimeType = event.fileName.toMimeType(),
                     receivedAt = Instant.ofEpochMilli(event.importedAtEpochMillis),
                 ),
-                source = stagingFile.inputStream(),
+                source = source,
+                expectedBytes = event.sizeBytes,
+                checkActive = checkActive,
             )
-
-            val record = tracker.recordSuccess(savedFile)
-            graph.historyRepository.appendRecord(record)
-            graph.historyRepository.upsertSession(tracker.runningSession())
-            UsbDebugLogger.d(
-                DebugTag,
-                "persist imported file success captureId=${event.captureId} file=${event.fileName} path=${savedFile.relativePath} uri=${savedFile.contentUri}",
-            )
-            maybeFinalizeCompletedSession()
-        } catch (error: Throwable) {
-            UsbDebugLogger.e(
-                DebugTag,
-                "persist imported file failed captureId=${event.captureId} file=${event.fileName}",
-                error,
-            )
-            val failedRecord = tracker.recordFailure(
-                UsbImportSessionEvent.FileImportFailed(
-                    captureId = event.captureId,
-                    fileName = event.fileName,
-                    reason = error.message
-                        ?: "\u4fdd\u5b58\u5bfc\u5165\u6587\u4ef6\u5931\u8d25\u3002",
-                    importedAtEpochMillis = event.importedAtEpochMillis,
-                ),
-            )
-            graph.historyRepository.appendRecord(failedRecord)
-            graph.historyRepository.upsertSession(tracker.runningSession())
-            maybeFinalizeCompletedSession()
-        } finally {
-            stagingFile.delete()
         }
-    }
-
-    private suspend fun persistFailedImport(event: UsbImportSessionEvent.FileImportFailed) {
-        val tracker = sessionTracker ?: return
-        UsbDebugLogger.e(
-            DebugTag,
-            "import failed captureId=${event.captureId} file=${event.fileName ?: "unknown"} reason=${event.reason}",
+        tracker.recordSuccess(event.fileName, saved)
+    } catch (error: Exception) {
+        if (error is CancellationException) throw error
+        UsbDebugLogger.e(DebugTag, "save failed file=${event.fileName}", error)
+        tracker.recordFailure(
+            UsbImportSessionEvent.FileImportFailed(
+                event.captureId, event.fileName, error.message ?: "保存失败", event.importedAtEpochMillis,
+            ),
         )
-        val record = tracker.recordFailure(event)
-        graph.historyRepository.appendRecord(record)
-        graph.historyRepository.upsertSession(tracker.runningSession())
-        maybeFinalizeCompletedSession()
-    }
-
-    private suspend fun maybeFinalizeCompletedSession() {
-        val tracker = sessionTracker ?: return
-        if (!shouldFinalizeCompletedSession) return
-        if (tracker.completedCount() < tracker.totalCount()) {
-            UsbDebugLogger.d(
-                DebugTag,
-                "complete finalize deferred completed=${tracker.completedCount()} target=${tracker.totalCount()}",
-            )
-            return
-        }
-        shouldFinalizeCompletedSession = false
-        finalizeActiveSession(status = SessionLifecycleStatus.Completed)
     }
 
     private suspend fun finalizeActiveSession(
@@ -520,16 +424,7 @@ class TransferReceiverService : Service() {
         lastErrorMessage: String? = null,
     ) {
         val tracker = sessionTracker ?: return
-        finalizeTracker(tracker, status, lastErrorMessage)
         sessionTracker = null
-        shouldFinalizeCompletedSession = false
-    }
-
-    private suspend fun finalizeTracker(
-        tracker: TransferSessionTracker,
-        status: SessionLifecycleStatus,
-        lastErrorMessage: String? = null,
-    ) {
         tracker.markError(lastErrorMessage)
         val finalSession = tracker.finishedSession(status)
         graph.historyRepository.finishSession(
@@ -577,7 +472,6 @@ class TransferReceiverService : Service() {
     }
 
     private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = getSystemService(NotificationManager::class.java)
         if (manager.getNotificationChannel(ChannelId) != null) return
 
@@ -603,8 +497,8 @@ class TransferReceiverService : Service() {
 
             is UsbImportSessionState.Starting -> ReceiverRuntimeState(
                 status = ReceiverServiceStatus.Starting,
-                usbModeLabel = request.settings.usbModePreference.name,
-                message = "\u6b63\u5728\u5efa\u7acb ${request.settings.usbModePreference.name} \u4f1a\u8bdd\u2026",
+                usbModeLabel = MTP_MODE,
+                message = "\u6b63\u5728\u5efa\u7acb $MTP_MODE \u4f1a\u8bdd\u2026",
             )
 
             is UsbImportSessionState.Ready -> ReceiverRuntimeState(
@@ -643,15 +537,7 @@ class TransferReceiverService : Service() {
         }
     }
 
-    private fun latestUsbModeLabel(): String? {
-        return when (val state = graph.usbImportSessionEngine.state.value) {
-            is UsbImportSessionState.Ready -> state.usbModeLabel
-            is UsbImportSessionState.Importing -> state.usbModeLabel
-            is UsbImportSessionState.Starting -> state.request.settings.usbModePreference.name
-            is UsbImportSessionState.Error -> state.request?.settings?.usbModePreference?.name
-            UsbImportSessionState.Stopped -> graph.usbConnectionMonitor.current().usbModeLabel
-        }
-    }
+    private fun latestUsbModeLabel(): String? = graph.usbConnectionMonitor.current().usbModeLabel
 
     private fun UsbConnectionSnapshot.startFailureMessage(): String {
         return when {
@@ -660,7 +546,7 @@ class TransferReceiverService : Service() {
             !hasPermission -> unavailableReason
                 ?: "\u68c0\u6d4b\u5230\u76f8\u673a\uff0c\u4f46\u8fd8\u6ca1\u6709 USB \u8bbf\u95ee\u6743\u9650\uff0c\u8bf7\u5728\u7cfb\u7edf\u5f39\u7a97\u4e2d\u6388\u6743\u3002"
             !isBrowsable -> unavailableReason
-                ?: "\u5f53\u524d USB \u6a21\u5f0f\u6682\u65f6\u4e0d\u53ef\u6d4f\u89c8\uff0c\u8bf7\u5207\u6362\u5230\u53d7\u652f\u6301\u7684 MTP \u6a21\u5f0f\u3002"
+                ?: "请将相机的 USB 连接模式设为 MTP，然后重新扫描。"
             else -> "\u5f53\u524d USB \u4f1a\u8bdd\u6682\u65f6\u4e0d\u53ef\u7528\u3002"
         }
     }
@@ -670,7 +556,7 @@ class TransferReceiverService : Service() {
             !isConnected -> "\u76f8\u673a\u5df2\u65ad\u5f00\uff0cUSB \u4f1a\u8bdd\u5df2\u7ed3\u675f\u3002"
             !hasPermission -> "\u5df2\u4e22\u5931 USB \u8bbf\u95ee\u6743\u9650\uff0c\u8bf7\u91cd\u65b0\u6388\u6743\u540e\u518d\u626b\u63cf\u3002"
             !isBrowsable -> unavailableReason
-                ?: "\u5f53\u524d USB \u6a21\u5f0f\u4e0d\u652f\u6301\u6d4f\u89c8\uff0c\u8bf7\u5207\u6362\u76f8\u673a\u5230 MTP \u540e\u91cd\u65b0\u626b\u63cf\u3002"
+                ?: "请将相机的 USB 连接模式设为 MTP，然后重新扫描。"
             else -> unavailableReason
                 ?: "\u5f53\u524d USB \u4f1a\u8bdd\u4e0d\u53ef\u7528\u3002"
         }

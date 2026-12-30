@@ -1,6 +1,5 @@
 package com.rawbridge.backend.platform.usb
 
-import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.LocalDateTime
@@ -68,7 +67,6 @@ internal object UsbBulkMtpProtocol {
     const val ObjectFormatSonyRaw = 0xB101
 
     const val RootParentHandle = -1
-    const val UnknownObjectSize = 0xFFFF_FFFFL
 
     fun buildCommandContainer(
         code: Int,
@@ -91,7 +89,7 @@ internal object UsbBulkMtpProtocol {
     fun parseContainerHeader(bytes: ByteArray): MtpContainerHeader {
         val reader = MtpDataReader(bytes)
         return MtpContainerHeader(
-            length = reader.readInt32(),
+            length = reader.readInt32().also { require(it >= 12) { "无效的 MTP 报文长度" } },
             type = reader.readUInt16(),
             code = reader.readUInt16(),
             transactionId = reader.readInt32(),
@@ -99,7 +97,7 @@ internal object UsbBulkMtpProtocol {
     }
 
     fun parseResponseParameters(payload: ByteArray): IntArray {
-        if (payload.isEmpty()) return intArrayOf()
+        require(payload.size % 4 == 0) { "MTP 响应参数不完整" }
         val reader = MtpDataReader(payload)
         val parameters = IntArray(payload.size / 4)
         var index = 0
@@ -184,8 +182,8 @@ internal object UsbBulkMtpProtocol {
         val associationDescription = reader.readInt32()
         val sequenceNumber = reader.readUInt32()
         val fileName = reader.readString()
-        val created = parsePtpDateTime(reader.readString())
-        val modified = parsePtpDateTime(reader.readString())
+        val created = parseMtpDateTime(reader.readString())
+        val modified = parseMtpDateTime(reader.readString())
         val keywords = reader.readString()
         return CameraObjectDescriptor(
             storageId = storageId,
@@ -288,7 +286,7 @@ internal object UsbBulkMtpProtocol {
         }
     }
 
-    fun parsePtpDateTime(value: String): Long? {
+    fun parseMtpDateTime(value: String): Long? {
         if (value.length < 15) return null
         return runCatching {
             val dateTime = LocalDateTime.of(
@@ -317,140 +315,6 @@ internal class MtpOperationException(
     val transactionId: Int,
     detailMessage: String = UsbBulkMtpProtocol.responseMessage(responseCode),
 ) : IllegalStateException(detailMessage)
-
-internal class MtpContainerStreamReader(
-    private val readChunk: (ByteArray, Int, Int) -> Int,
-    bufferSize: Int = 16 * 1024,
-) {
-    private val buffer = ByteArray(bufferSize)
-    private var bufferOffset = 0
-    private var bufferSize = 0
-
-    fun readHeader(): MtpContainerHeader {
-        val bytes = ByteArray(ContainerHeaderSize)
-        readFully(bytes, 0, bytes.size)
-        return UsbBulkMtpProtocol.parseContainerHeader(bytes).also { header ->
-            check(header.length >= ContainerHeaderSize) {
-                "MTP container length invalid: ${header.length}"
-            }
-        }
-    }
-
-    fun readPayload(header: MtpContainerHeader): ByteArray {
-        val payloadSize = header.payloadSize()
-        check(payloadSize <= MaxBufferedPayloadSize) {
-            "MTP container payload too large to buffer: $payloadSize"
-        }
-        return ByteArray(payloadSize).also { payload ->
-            readFully(payload, 0, payload.size)
-        }
-    }
-
-    fun copyPayloadTo(
-        header: MtpContainerHeader,
-        output: OutputStream,
-    ): Long {
-        var remaining = header.payloadSize()
-        var copied = 0L
-        while (remaining > 0) {
-            ensureBuffered()
-            val count = minOf(remaining, bufferSize - bufferOffset)
-            output.write(buffer, bufferOffset, count)
-            bufferOffset += count
-            remaining -= count
-            copied += count
-        }
-        return copied
-    }
-
-    fun reset() {
-        bufferOffset = 0
-        bufferSize = 0
-    }
-
-    private fun readFully(
-        destination: ByteArray,
-        destinationOffset: Int,
-        length: Int,
-    ) {
-        var copied = 0
-        while (copied < length) {
-            ensureBuffered()
-            val count = minOf(length - copied, bufferSize - bufferOffset)
-            System.arraycopy(buffer, bufferOffset, destination, destinationOffset + copied, count)
-            bufferOffset += count
-            copied += count
-        }
-    }
-
-    private fun ensureBuffered() {
-        if (bufferOffset < bufferSize) return
-        bufferOffset = 0
-        bufferSize = readChunk(buffer, 0, buffer.size)
-        check(bufferSize > 0) { "MTP transport returned no bytes" }
-    }
-
-    private fun MtpContainerHeader.payloadSize(): Int {
-        return length - ContainerHeaderSize
-    }
-
-    private companion object {
-        const val ContainerHeaderSize = 12
-        const val MaxBufferedPayloadSize = 16 * 1024 * 1024
-    }
-}
-
-internal fun requireExpectedObjectSize(
-    expectedSizeBytes: Long?,
-    actualSizeBytes: Long,
-) {
-    val expected = normalizeExpectedObjectSize(expectedSizeBytes) ?: return
-    check(actualSizeBytes == expected) {
-        "MTP object size mismatch expected=$expected actual=$actualSizeBytes"
-    }
-}
-
-internal fun normalizeExpectedObjectSize(expectedSizeBytes: Long?): Long? {
-    return expectedSizeBytes
-        ?.takeUnless { it == UsbBulkMtpProtocol.UnknownObjectSize }
-}
-
-internal fun buildPartialObject64Parameters(
-    handle: Int,
-    offset: Long,
-    maximumBytes: Int,
-): IntArray {
-    require(offset >= 0L) { "MTP partial-object offset must not be negative" }
-    require(maximumBytes >= 0) { "MTP partial-object maximum bytes must not be negative" }
-    return intArrayOf(
-        handle,
-        (offset and 0xFFFF_FFFFL).toInt(),
-        ((offset ushr 32) and 0xFFFF_FFFFL).toInt(),
-        maximumBytes,
-    )
-}
-
-internal fun toPartialObjectOffset(offset: Long): Int {
-    require(offset in 0L..0xFFFF_FFFFL) {
-        "GetPartialObject only supports UInt32 offsets"
-    }
-    return offset.toInt()
-}
-
-internal fun requireExpectedMtpTransaction(
-    header: MtpContainerHeader,
-    transactionId: Int,
-    expectedDataOperation: Int? = null,
-) {
-    check(header.transactionId == transactionId) {
-        "MTP transaction mismatch expected=$transactionId actual=${header.transactionId}"
-    }
-    if (header.type == UsbBulkMtpProtocol.ContainerTypeData && expectedDataOperation != null) {
-        check(header.code == expectedDataOperation) {
-            "MTP data operation mismatch expected=$expectedDataOperation actual=${header.code}"
-        }
-    }
-}
 
 internal class MtpDataReader(
     private val bytes: ByteArray,
@@ -497,13 +361,15 @@ internal class MtpDataReader(
     }
 
     fun readUInt16Array(): IntArray {
-        val count = readUInt32().toInt().coerceAtLeast(0)
-        return IntArray(count) { readUInt16() }
+        val count = readUInt32()
+        require(count <= remaining / 2) { "MTP 数组长度超出报文" }
+        return IntArray(count.toInt()) { readUInt16() }
     }
 
     fun readUInt32Array(): IntArray {
-        val count = readUInt32().toInt().coerceAtLeast(0)
-        return IntArray(count) { readInt32() }
+        val count = readUInt32()
+        require(count <= remaining / 4) { "MTP 数组长度超出报文" }
+        return IntArray(count.toInt()) { readInt32() }
     }
 
     fun readString(): String {

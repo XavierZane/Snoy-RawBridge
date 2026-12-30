@@ -2,9 +2,9 @@ package com.rawbridge.backend.history.db
 
 import androidx.room.Dao
 import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -27,11 +27,19 @@ interface TransferHistoryDao {
     )
     fun observeRecentRecords(limit: Int): Flow<List<TransferFileRecordEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // REPLACE deletes the parent and cascades to all files already in this batch.
+    @Upsert
     suspend fun upsertSession(entity: TransferSessionEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert
     suspend fun insertRecord(entity: TransferFileRecordEntity)
+
+    @Transaction
+    suspend fun recordProgress(session: TransferSessionEntity, record: TransferFileRecordEntity) {
+        require(record.sessionId == session.sessionId)
+        upsertSession(session)
+        insertRecord(record)
+    }
 
     @Query(
         """

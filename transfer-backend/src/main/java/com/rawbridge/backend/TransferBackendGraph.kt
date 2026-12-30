@@ -54,6 +54,7 @@ internal object TransferBackendGraph {
         val incomingFileStore = MediaStoreIncomingFileStore(context)
         val usbImportSessionEngine = AndroidUsbImportSessionEngine(
             context = context,
+            settingsRepository = settingsRepository,
             usbConnectionMonitor = usbConnectionMonitor,
             browseClient = browseClient,
         )

@@ -5,24 +5,14 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.rawbridge.backend.TransferBackend
 import com.rawbridge.backend.config.ReceiverSettings
-import com.rawbridge.backend.config.UsbModePreference
-import com.rawbridge.backend.debug.UsbDebugLogEntry
 import com.rawbridge.backend.debug.UsbDebugLogLevel
 import com.rawbridge.backend.debug.UsbDebugLogger
-import com.rawbridge.backend.history.SessionLifecycleStatus
 import com.rawbridge.backend.history.TransferFileRecord
-import com.rawbridge.backend.history.TransferRecordStatus
 import com.rawbridge.backend.history.TransferSession
 import com.rawbridge.backend.platform.UsbConnectionSnapshot
 import com.rawbridge.backend.platform.usb.UsbCameraCatalogItem
 import com.rawbridge.backend.runtime.ReceiverRuntimeState
 import com.rawbridge.backend.runtime.ReceiverServiceStatus
-import com.rawbridge.backend.storage.StoragePolicyPlanner
-import com.rawbridge.backend.storage.StoredFileType
-import java.time.Instant
-import java.time.LocalDateTime
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,14 +34,15 @@ class RawBridgeViewModel(
     private var latestRuntimeState: ReceiverRuntimeState = ReceiverRuntimeState()
     private var latestHistoryRecords: List<TransferFileRecord> = emptyList()
     private var latestSessions: List<TransferSession> = emptyList()
-    private var latestCatalog: List<UsbCameraCatalogItem> = emptyList()
+    private var latestCatalog: List<CapturePreviewItem> = emptyList()
+    private var catalogIds: Set<String> = emptySet()
     private var pendingImportSelection: List<String>? = null
     private var lastObservedConnected: Boolean? = null
     private var lastObservedReadyToBrowse: Boolean? = null
     private var connectionNoticeCounter: Long = 0
 
     init {
-        observeUiPreferences()
+        restoreUiPreferences()
         observeUsbSnapshots()
         observeSettings()
         observeRuntimeState()
@@ -100,10 +91,6 @@ class RawBridgeViewModel(
         transferBackend.clearUsbDebugLogs()
     }
 
-    fun setUsbModePreference(mode: UsbModePreference) {
-        _uiState.update { it.copy(config = it.config.copy(usbModePreference = mode)) }
-    }
-
     fun updateDirectory(value: String) {
         _uiState.update { it.copy(config = it.config.copy(saveDirectory = value)) }
     }
@@ -125,6 +112,26 @@ class RawBridgeViewModel(
         _uiState.update { it.copy(config = it.config.copy(clearPreviewCacheOnDisconnect = enabled)) }
     }
 
+    suspend fun refreshPreviewCacheSize() {
+        val bytes = transferBackend.usbImportSessionEngine.previewCacheSize()
+        _uiState.update { it.copy(previewCacheBytes = bytes) }
+    }
+
+    fun clearPreviewCache() {
+        if (_uiState.value.clearingPreviewCache) return
+        _uiState.update { it.copy(clearingPreviewCache = true) }
+        viewModelScope.launch {
+            val cleared = transferBackend.usbImportSessionEngine.clearPreviewCache()
+            _uiState.update {
+                it.copy(
+                    clearingPreviewCache = false,
+                    previewCacheBytes = if (cleared) 0L else null,
+                    snackbarMessage = if (cleared) "已清除本机缩略图缓存" else "部分缓存未能清除，请重试",
+                )
+            }
+        }
+    }
+
     fun saveConfiguration() {
         val settings = _uiState.value.config.toReceiverSettings()
         viewModelScope.launch {
@@ -133,10 +140,7 @@ class RawBridgeViewModel(
             persistUiPreferences(
                 latestUiPreferences.copy(hasCompletedOnboarding = true),
             )
-            val snapshot = withContext(Dispatchers.IO) {
-                transferBackend.usbConnectionMonitor.refresh(settings.usbModePreference)
-            }
-            maybeAutoManageUsbSession(snapshot)
+            maybeAutoManageUsbSession(transferBackend.usbConnectionMonitor.current())
             syncUiFromBackend(
                 snackbarMessage = "配置已保存，可以返回主页开始导入。",
                 forceScreen = RawBridgeScreen.Home,
@@ -150,12 +154,15 @@ class RawBridgeViewModel(
         viewModelScope.launch {
             UsbDebugLogger.d(
                 UiDebugTag,
-                "runConnectionCheck start preferredMode=${_uiState.value.config.usbModePreference.name}",
+                "runConnectionCheck start mode=MTP",
             )
-            val snapshot = withContext(Dispatchers.IO) {
-                transferBackend.usbConnectionMonitor.refresh(
-                    _uiState.value.config.usbModePreference,
-                )
+            val monitor = transferBackend.usbConnectionMonitor
+            val active = latestRuntimeState.status in setOf(
+                ReceiverServiceStatus.Starting, ReceiverServiceStatus.Ready, ReceiverServiceStatus.Receiving,
+            )
+            // A second probe would claim the endpoints owned by the active transfer.
+            val snapshot = if (active) monitor.current() else withContext(Dispatchers.IO) {
+                monitor.refresh()
             }
             val result = buildConnectionResult(snapshot)
             maybeAutoManageUsbSession(snapshot)
@@ -168,7 +175,6 @@ class RawBridgeViewModel(
                 state.copy(
                     config = state.config.copy(
                         connectedDeviceName = snapshot.deviceName ?: state.config.connectedDeviceName,
-                        usbModeLabel = snapshot.usbModeLabel ?: state.config.usbModeLabel,
                     ),
                     connectionCheckState = result,
                 )
@@ -239,26 +245,14 @@ class RawBridgeViewModel(
         }
     }
 
-    fun selectCaptureFilter(filter: CapturePickerFilter) {
-        _uiState.update { state ->
-            val nextFilter = if (
-                filter == CapturePickerFilter.Selected &&
-                !state.isMultiSelectMode
-            ) {
-                CapturePickerFilter.All
-            } else {
-                filter
-            }
-            val nextFiltered = state.captureLibrary.filteredBy(nextFilter, state.selectedCaptureIds)
-            val nextFocusedId = state.focusedCaptureId?.takeIf { focusedId ->
-                nextFiltered.any { it.id == focusedId }
-            } ?: nextFiltered.firstOrNull()?.id ?: state.focusedCaptureId
+    fun setGalleryColumns(columns: GalleryColumns) {
+        if (_uiState.value.galleryColumns == columns) return
+        _uiState.update { it.copy(galleryColumns = columns) }
+        persistUiPreferencesFromState()
+    }
 
-            state.copy(
-                captureFilter = nextFilter,
-                focusedCaptureId = nextFocusedId,
-            )
-        }
+    fun selectCaptureFilter(filter: CapturePickerFilter) {
+        _uiState.update { it.withGallerySelection(filter = filter) }
         persistUiPreferencesFromState()
     }
 
@@ -273,89 +267,36 @@ class RawBridgeViewModel(
     }
 
     fun toggleMultiSelectMode() {
-        _uiState.update { state ->
-            if (state.activeTransfer != null) {
-                state
-            } else {
-                val leavingMultiSelect = state.isMultiSelectMode
-                val nextFilter = if (
-                    leavingMultiSelect &&
-                    state.captureFilter == CapturePickerFilter.Selected
-                ) {
-                    CapturePickerFilter.All
-                } else {
-                    state.captureFilter
-                }
-                val nextFiltered = state.captureLibrary.filteredBy(nextFilter, state.selectedCaptureIds)
-                val nextFocusedId = state.focusedCaptureId?.takeIf { focusedId ->
-                    nextFiltered.any { it.id == focusedId }
-                } ?: nextFiltered.firstOrNull()?.id ?: state.focusedCaptureId
-
-                state.copy(
-                    isMultiSelectMode = !leavingMultiSelect,
-                    captureFilter = nextFilter,
-                    focusedCaptureId = nextFocusedId,
-                )
-            }
-        }
+        _uiState.update { it.withGallerySelection(multiSelect = !it.isMultiSelectMode) }
         persistUiPreferencesFromState()
     }
 
     fun toggleCaptureSelection(captureId: String) {
         _uiState.update { state ->
-            if (state.activeTransfer != null || state.captureLibrary.none { it.id == captureId }) {
-                state
-            } else {
-                val nextSelection = state.selectedCaptureIds.toMutableSet().apply {
-                    if (!add(captureId)) {
-                        remove(captureId)
-                    }
-                }
-                state.copy(
-                    isMultiSelectMode = true,
-                    selectedCaptureIds = nextSelection,
-                    focusedCaptureId = captureId,
-                )
-            }
+            if (state.filteredCaptureLibrary.none { it.id == captureId }) return@update state
+            val ids = state.selectedCaptureIds.toMutableSet()
+            if (!ids.add(captureId)) ids.remove(captureId)
+            state.withGallerySelection(multiSelect = true, ids = ids, focusId = captureId)
         }
         persistUiPreferencesFromState()
     }
 
     fun selectAllVisibleCaptures() {
         _uiState.update { state ->
-            if (state.activeTransfer != null) {
-                state
+            val visible = state.filteredCaptureLibrary.mapTo(hashSetOf()) { it.id }
+            if (visible.isEmpty()) return@update state
+            val ids = if (state.allVisibleCapturesSelected) {
+                state.selectedCaptureIds - visible
             } else {
-                val visibleIds = state.filteredCaptureLibrary.map { it.id }.toSet()
-                if (visibleIds.isEmpty()) {
-                    return@update state
-                }
-                val nextSelection = if (visibleIds.all { it in state.selectedCaptureIds }) {
-                    state.selectedCaptureIds - visibleIds
-                } else {
-                    state.selectedCaptureIds + visibleIds
-                }
-                state.copy(
-                    isMultiSelectMode = true,
-                    selectedCaptureIds = nextSelection,
-                )
+                state.selectedCaptureIds + visible
             }
+            state.withGallerySelection(multiSelect = true, ids = ids)
         }
         persistUiPreferencesFromState()
     }
 
     fun clearSelectedCaptures() {
-        _uiState.update { state ->
-            if (state.activeTransfer != null) {
-                state
-            } else {
-                state.copy(
-                    captureFilter = CapturePickerFilter.All,
-                    isMultiSelectMode = false,
-                    selectedCaptureIds = emptySet(),
-                )
-            }
-        }
+        _uiState.update { it.withGallerySelection(multiSelect = false, ids = emptySet()) }
         persistUiPreferencesFromState()
     }
 
@@ -403,6 +344,7 @@ class RawBridgeViewModel(
 
     fun clearHistory() {
         viewModelScope.launch {
+            if (_uiState.value.activeTransfer != null) return@launch
             transferBackend.historyRepository.clearAll()
             latestHistoryRecords = emptyList()
             latestSessions = emptyList()
@@ -419,12 +361,15 @@ class RawBridgeViewModel(
         _uiState.update { it.copy(connectionNotice = null) }
     }
 
-    private fun observeUiPreferences() {
+    private fun restoreUiPreferences() {
         viewModelScope.launch {
-            uiPreferencesRepository.preferences.collect { preferences ->
-                latestUiPreferences = preferences
-                syncUiFromBackend()
-            }
+            // This ViewModel is the sole writer. Replaying each asynchronous save here
+            // could overwrite newer taps when the user selects several photos quickly.
+            val initial = latestUiPreferences
+            val restored = uiPreferencesRepository.current()
+            if (latestUiPreferences !== initial) return@launch
+            latestUiPreferences = restored
+            syncUiFromBackend()
         }
     }
 
@@ -437,6 +382,7 @@ class RawBridgeViewModel(
                     if (latestUiPreferences.selectedCaptureIds.isNotEmpty() || latestUiPreferences.isMultiSelectMode) {
                         persistUiPreferences(
                             latestUiPreferences.copy(
+                                captureFilter = latestUiPreferences.captureFilter.availableFor(false, false),
                                 isMultiSelectMode = false,
                                 selectedCaptureIds = emptySet(),
                             ),
@@ -499,10 +445,15 @@ class RawBridgeViewModel(
         viewModelScope.launch {
             transferBackend.settingsRepository.settings.collect { settings ->
                 latestSettings = settings
-                val snapshot = withContext(Dispatchers.IO) {
-                    transferBackend.usbConnectionMonitor.refresh(settings.usbModePreference)
+                // Catalog updates must not reset unsaved edits in the settings screen.
+                _uiState.update { it.copy(config = it.config.merge(settings)) }
+                // A single probe owner prevents competing sessions when the app starts.
+                val current = transferBackend.usbConnectionMonitor.current()
+                if (!current.isReadyToBrowse) {
+                    withContext(Dispatchers.IO) {
+                        transferBackend.usbConnectionMonitor.refresh()
+                    }
                 }
-                maybeAutoManageUsbSession(snapshot)
                 syncUiFromBackend()
             }
         }
@@ -546,14 +497,27 @@ class RawBridgeViewModel(
         }
     }
 
+    suspend fun loadPreviews(ids: List<String>) {
+        transferBackend.usbImportSessionEngine.loadPreviews(ids)
+    }
+
     private fun observeCatalog() {
         viewModelScope.launch {
+            var cache = emptyMap<String, Pair<UsbCameraCatalogItem, CapturePreviewItem>>()
             transferBackend.usbImportSessionEngine.catalog.collect { catalog ->
-                latestCatalog = catalog
-                UsbDebugLogger.d(
-                    UiDebugTag,
-                    "catalog observed count=${catalog.size} raw=${catalog.count { it.fileType == StoredFileType.RAW }} jpeg=${catalog.count { it.fileType == StoredFileType.JPEG }}",
-                )
+                val (mapped, nextCache) = withContext(Dispatchers.Default) {
+                    val index = HashMap<String, Pair<UsbCameraCatalogItem, CapturePreviewItem>>(catalog.size)
+                    val rows = catalog.map { item ->
+                        val entry = cache[item.id]?.takeIf { it.first == item } ?: (item to item.toUiModel())
+                        index[item.id] = entry
+                        entry.second
+                    }
+                    rows to index
+                }
+                if (catalog !== transferBackend.usbImportSessionEngine.catalog.value) return@collect
+                cache = nextCache
+                catalogIds = nextCache.keys
+                latestCatalog = mapped
                 trimPersistedSelectionToCatalog()
                 runPendingImportIfNeeded()
                 syncUiFromBackend()
@@ -564,7 +528,9 @@ class RawBridgeViewModel(
     private fun observeUsbDebugLogs() {
         viewModelScope.launch {
             transferBackend.usbDebugLogs.collect { logs ->
-                val visibleLogs = visibleUsbDebugLogs(logs)
+                val visibleLogs = logs.filter { entry ->
+                    entry.level != UsbDebugLogLevel.Debug
+                }
                 _uiState.update {
                     it.copy(usbDebugLogs = visibleLogs.asReversed().map { entry -> entry.toUiModel() })
                 }
@@ -582,52 +548,29 @@ class RawBridgeViewModel(
 
         _uiState.update { state ->
             val nextConfig = state.config
-                .merge(latestSettings)
                 .copy(
                     connectedDeviceName = latestRuntimeState.connectedDeviceName
                         ?: usbSnapshot.deviceName
                         ?: state.config.connectedDeviceName,
-                    usbModeLabel = latestRuntimeState.usbModeLabel
-                        ?: usbSnapshot.usbModeLabel
-                        ?: state.config.usbModeLabel,
                 )
-            val nextLibrary = latestCatalog.map { it.toUiModel() }
+            val nextLibrary = latestCatalog
             val validSelection = latestUiPreferences.selectedCaptureIds.filterTo(mutableSetOf()) { selectedId ->
-                nextLibrary.any { it.id == selectedId }
+                selectedId in catalogIds
             }
             val persistedMultiSelectMode = latestUiPreferences.isMultiSelectMode
-            val preferredFilter = when {
-                latestUiPreferences.captureFilter == CapturePickerFilter.Selected &&
-                    (validSelection.isEmpty() || !persistedMultiSelectMode) ->
-                    CapturePickerFilter.All
-                else -> latestUiPreferences.captureFilter
-            }
-            // The filter is persisted across launches. A camera can expose only RAW or only
-            // JPEG in the first incremental batch, so never let a stale filter hide every row.
-            val nextFilter = if (
-                nextLibrary.isNotEmpty() &&
-                nextLibrary.filteredBy(preferredFilter, validSelection).isEmpty()
-            ) {
-                CapturePickerFilter.All
-            } else {
-                preferredFilter
-            }
-            if (nextFilter != latestUiPreferences.captureFilter) {
-                persistUiPreferences(
-                    latestUiPreferences.copy(captureFilter = nextFilter),
-                )
-            }
+            val nextFilter = latestUiPreferences.captureFilter.availableFor(
+                persistedMultiSelectMode, validSelection.isNotEmpty(),
+            )
             val nextFocus = state.focusedCaptureId?.takeIf { focusedId ->
-                nextLibrary.any { it.id == focusedId }
+                focusedId in catalogIds
             } ?: nextLibrary.firstOrNull()?.id
             val completedOnboarding = onboardingCompleted ?: latestUiPreferences.hasCompletedOnboarding
 
             state.copy(
-                // A default save directory is valid but does not mean the user has completed
-                // setup. Keep this in sync with the condition that starts USB scanning.
-                isConfigured = completedOnboarding && latestSettings.isValid(),
+                isConfigured = latestSettings.isValid(),
                 hasCompletedOnboarding = completedOnboarding,
                 themeMode = latestUiPreferences.themeMode,
+                galleryColumns = latestUiPreferences.galleryColumns,
                 currentScreen = forceScreen ?: state.currentScreen,
                 config = nextConfig,
                 serviceState = latestRuntimeState.toUiState(),
@@ -658,14 +601,11 @@ class RawBridgeViewModel(
         if (latestCatalog.isEmpty() || latestRuntimeState.status == ReceiverServiceStatus.Starting) {
             return
         }
-        val availableIds = latestCatalog.map { it.id }.toSet()
+        val availableIds = catalogIds
         val trimmedSelection = latestUiPreferences.selectedCaptureIds.filterTo(mutableSetOf()) { it in availableIds }
-        val trimmedFilter = when {
-            latestUiPreferences.captureFilter == CapturePickerFilter.Selected &&
-                (trimmedSelection.isEmpty() || !latestUiPreferences.isMultiSelectMode) ->
-                CapturePickerFilter.All
-            else -> latestUiPreferences.captureFilter
-        }
+        val trimmedFilter = latestUiPreferences.captureFilter.availableFor(
+            latestUiPreferences.isMultiSelectMode, trimmedSelection.isNotEmpty(),
+        )
         if (trimmedSelection != latestUiPreferences.selectedCaptureIds || trimmedFilter != latestUiPreferences.captureFilter) {
             persistUiPreferences(
                 latestUiPreferences.copy(
@@ -682,6 +622,7 @@ class RawBridgeViewModel(
             latestUiPreferences.copy(
                 hasCompletedOnboarding = snapshot.hasCompletedOnboarding,
                 themeMode = snapshot.themeMode,
+                galleryColumns = snapshot.galleryColumns,
                 captureFilter = snapshot.captureFilter,
                 isMultiSelectMode = snapshot.isMultiSelectMode,
                 selectedCaptureIds = snapshot.selectedCaptureIds,
@@ -697,14 +638,7 @@ class RawBridgeViewModel(
     }
 
     private fun maybeAutoManageUsbSession(snapshot: UsbConnectionSnapshot) {
-        if (!latestUiPreferences.hasCompletedOnboarding || !latestSettings.isValid()) {
-            UsbDebugLogger.d(
-                UiDebugTag,
-                "autoManage skipped reason=not-configured onboarding=${latestUiPreferences.hasCompletedOnboarding} settingsValid=${latestSettings.isValid()}",
-            )
-            return
-        }
-        if (!snapshot.isReadyToBrowse) {
+        if (!latestSettings.canBrowse(snapshot)) {
             UsbDebugLogger.d(
                 UiDebugTag,
                 "autoManage skipped reason=not-ready connected=${snapshot.isConnected} permission=${snapshot.hasPermission} browsable=${snapshot.isBrowsable} protocolReady=${snapshot.protocolReady}",
@@ -744,12 +678,13 @@ class RawBridgeViewModel(
         if (latestRuntimeState.status != ReceiverServiceStatus.Ready) {
             return
         }
-        if (latestCatalog.isEmpty()) {
+        val current = transferBackend.usbImportSessionEngine.catalog.value
+        if (current.isEmpty()) {
             transferBackend.runtimeController.refreshCatalog()
             return
         }
 
-        val availableIds = latestCatalog.map { it.id }.toSet()
+        val availableIds = current.mapTo(hashSetOf()) { it.id }
         val validPending = pending.filter { it in availableIds }
         pendingImportSelection = null
 
@@ -785,300 +720,3 @@ class RawBridgeViewModel(
         }
     }
 }
-
-internal fun visibleUsbDebugLogs(logs: List<UsbDebugLogEntry>): List<UsbDebugLogEntry> = logs
-
-private fun initialBackendUiState(): RawBridgeUiState {
-    return RawBridgeUiState(
-        currentScreen = RawBridgeScreen.Home,
-    )
-}
-
-private fun ConnectionConfig.merge(settings: ReceiverSettings): ConnectionConfig {
-    return copy(
-        usbModePreference = settings.usbModePreference,
-        saveDirectory = settings.saveRoot,
-        autoCreateDateFolder = settings.autoCreateDateFolder,
-        splitRawAndJpeg = settings.splitRawAndJpeg,
-        clearPreviewCacheOnDisconnect = settings.clearPreviewCacheOnDisconnect,
-    )
-}
-
-private fun ConnectionConfig.toReceiverSettings(): ReceiverSettings {
-    val defaults = ReceiverSettings()
-    return ReceiverSettings(
-        usbModePreference = usbModePreference,
-        saveRoot = StoragePolicyPlanner.normalizeSaveRoot(
-            saveDirectory.ifBlank { defaults.saveRoot },
-        ),
-        autoCreateDateFolder = autoCreateDateFolder,
-        splitRawAndJpeg = splitRawAndJpeg,
-        clearPreviewCacheOnDisconnect = clearPreviewCacheOnDisconnect,
-    )
-}
-
-private fun ReceiverSettings.isValid(): Boolean {
-    return saveRoot.isNotBlank()
-}
-
-private fun ReceiverRuntimeState.toUiState(): ReceiverServiceState {
-    return when (status) {
-        ReceiverServiceStatus.Stopped -> ReceiverServiceState.Stopped
-        ReceiverServiceStatus.Starting -> ReceiverServiceState.Stopped
-        ReceiverServiceStatus.Ready -> ReceiverServiceState.Ready
-        ReceiverServiceStatus.Receiving -> ReceiverServiceState.Receiving
-        ReceiverServiceStatus.Error -> ReceiverServiceState.Stopped
-    }
-}
-
-private fun buildConnectionResult(snapshot: UsbConnectionSnapshot): ConnectionCheckState.Result {
-    return when {
-        !snapshot.isConnected -> ConnectionCheckState.Result(
-            success = false,
-            message = snapshot.unavailableReason ?: "未检测到相机，请检查 USB 线和 OTG。",
-        )
-
-        !snapshot.hasPermission -> ConnectionCheckState.Result(
-            success = false,
-            message = snapshot.unavailableReason ?: "相机已连接，但还没有 USB 访问权限。",
-        )
-
-        !snapshot.isBrowsable -> ConnectionCheckState.Result(
-            success = false,
-            message = snapshot.unavailableReason ?: "当前 USB 模式暂时不可浏览，请切换到支持的 MTP 模式。",
-        )
-
-        else -> ConnectionCheckState.Result(
-            success = true,
-            message = "USB 已就绪，当前模式 ${snapshot.usbModeLabel ?: "MTP"}。",
-        )
-    }
-}
-
-private fun buildConnectionCheckState(
-    current: ConnectionCheckState,
-    snapshot: UsbConnectionSnapshot,
-    hasCatalog: Boolean,
-    runtimeState: ReceiverRuntimeState,
-): ConnectionCheckState {
-    return when {
-        current is ConnectionCheckState.Checking &&
-            runtimeState.status == ReceiverServiceStatus.Starting -> ConnectionCheckState.Checking
-        runtimeState.status == ReceiverServiceStatus.Error -> ConnectionCheckState.Result(
-            success = false,
-            message = runtimeState.message,
-        )
-        !snapshot.isConnected -> ConnectionCheckState.Result(
-            success = false,
-            message = snapshot.unavailableReason ?: "未检测到相机，请检查 USB 连接。",
-        )
-        snapshot.isConnected && !snapshot.hasPermission -> ConnectionCheckState.Result(
-            success = false,
-            message = snapshot.unavailableReason ?: "请在系统弹窗中授权 USB 访问。",
-        )
-        !snapshot.isBrowsable -> ConnectionCheckState.Result(
-            success = false,
-            message = snapshot.unavailableReason ?: "当前 USB 模式暂时不可浏览，请切换到支持的 MTP 模式。",
-        )
-        hasCatalog || runtimeState.status == ReceiverServiceStatus.Ready ||
-            runtimeState.status == ReceiverServiceStatus.Receiving -> ConnectionCheckState.Result(
-            success = true,
-            message = "USB 会话已就绪，可浏览并按需导入。",
-        )
-        else -> current
-    }
-}
-
-private fun TransferFileRecord.toUiModel(): TransferHistoryRecord {
-    return TransferHistoryRecord(
-        id = recordId,
-        fileName = savedFileName.ifBlank { originalFileName },
-        fileType = fileType.toUiFileType(),
-        sizeLabel = formatBytes(sizeBytes),
-        status = when (status) {
-            TransferRecordStatus.Success -> TransferResultStatus.Success
-            TransferRecordStatus.Failed -> TransferResultStatus.Failed
-        },
-        savedPath = savedPath.orEmpty(),
-        transferredAt = receivedAtEpochMillis.toLocalDateTime(),
-        message = errorMessage,
-    )
-}
-
-private fun TransferSession.toUiSummary(): TransferSessionSummary? {
-    val finishedAt = finishedAtEpochMillis ?: return null
-    return TransferSessionSummary(
-        finishedAt = finishedAt.toLocalDateTime(),
-        successCount = successCount,
-        failedCount = failedCount,
-        totalSizeLabel = formatBytes(totalBytes),
-        destinationLabel = targetDirectory,
-    )
-}
-
-private fun buildActiveTransfer(
-    runtimeState: ReceiverRuntimeState,
-    session: TransferSession?,
-    records: List<TransferFileRecord>,
-): ActiveTransfer? {
-    val runningSession = session?.takeIf { it.status == SessionLifecycleStatus.Running } ?: return null
-    val targetCount = runtimeState.totalCountHint
-        .takeIf { it > 0 }
-        ?: runningSession.totalCount
-    if (runtimeState.status != ReceiverServiceStatus.Receiving && targetCount == 0) {
-        return null
-    }
-
-    val sessionRecords = records
-        .filter { it.sessionId == runningSession.sessionId }
-        .sortedByDescending { it.receivedAtEpochMillis }
-    val currentFileName = runtimeState.currentFileNameHint()
-        ?: sessionRecords.firstOrNull()?.savedFileName
-        ?: "等待下一张照片"
-    val completedCount = runningSession.successCount + runningSession.failedCount
-    val progress = when {
-        targetCount <= 0 -> 0f
-        else -> completedCount.toFloat() / targetCount.toFloat()
-    }
-
-    val batchItems = buildList {
-        if (runtimeState.status == ReceiverServiceStatus.Receiving) {
-            add(
-                TransferBatchItem(
-                    captureId = runtimeState.currentCaptureId ?: "receiving:$currentFileName",
-                    fileName = currentFileName,
-                    fileType = currentFileName.toUiFileType(),
-                    sizeLabel = "--",
-                    status = TransferItemStatus.Receiving,
-                ),
-            )
-        }
-        sessionRecords.take(6).forEach { record ->
-            add(
-                TransferBatchItem(
-                    captureId = record.recordId,
-                    fileName = record.savedFileName.ifBlank { record.originalFileName },
-                    fileType = record.fileType.toUiFileType(),
-                    sizeLabel = formatBytes(record.sizeBytes),
-                    status = when (record.status) {
-                        TransferRecordStatus.Success -> TransferItemStatus.Success
-                        TransferRecordStatus.Failed -> TransferItemStatus.Failed
-                    },
-                ),
-            )
-        }
-    }
-
-    return ActiveTransfer(
-        currentFileName = currentFileName,
-        progress = progress.coerceIn(0f, 1f),
-        receivedCount = completedCount,
-        successCount = runningSession.successCount,
-        failedCount = runningSession.failedCount,
-        totalSizeLabel = formatBytes(runningSession.totalBytes),
-        targetCount = targetCount.coerceAtLeast(1),
-        batchItems = batchItems,
-    )
-}
-
-private fun ReceiverRuntimeState.currentFileNameHint(): String? {
-    if (status != ReceiverServiceStatus.Receiving) {
-        return null
-    }
-    val prefix = "正在导入 "
-    return if (message.startsWith(prefix) && message.length > prefix.length) {
-        message.removePrefix(prefix)
-    } else {
-        null
-    }
-}
-
-private fun UsbCameraCatalogItem.toUiModel(): CapturePreviewItem {
-    val capturedAt = capturedAtEpochMillis.toLocalDateTime()
-    val previewMood = when (fileType) {
-        StoredFileType.JPEG -> CapturePreviewMood.WarmGlass
-        StoredFileType.RAW -> CapturePreviewMood.CoolSky
-        StoredFileType.OTHER -> CapturePreviewMood.DeepSlate
-    }
-    return CapturePreviewItem(
-        id = id,
-        fileName = fileName,
-        fileType = fileType.toUiFileType(),
-        sizeLabel = formatBytes(sizeBytes),
-        sizeInMegabytes = sizeBytes.toDouble() / 1024.0 / 1024.0,
-        shotTitle = fileName.substringBeforeLast('.', fileName),
-        shotNote = previewSourceLabel,
-        lensLabel = previewSourceLabel,
-        capturedAt = capturedAt,
-        previewMood = previewMood,
-        contentUri = null,
-        thumbnailUri = thumbnailUri,
-    )
-}
-
-private fun StoredFileType.toUiFileType(): CaptureFileType {
-    return when (this) {
-        StoredFileType.JPEG -> CaptureFileType.Jpeg
-        StoredFileType.RAW -> CaptureFileType.Raw
-        StoredFileType.OTHER -> CaptureFileType.Raw
-    }
-}
-
-private fun String.toUiFileType(): CaptureFileType {
-    return when (substringAfterLast('.', "").lowercase()) {
-        "jpg", "jpeg" -> CaptureFileType.Jpeg
-        else -> CaptureFileType.Raw
-    }
-}
-
-private fun Long.toLocalDateTime(): LocalDateTime {
-    return LocalDateTime.ofInstant(Instant.ofEpochMilli(this), ZoneId.systemDefault())
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0L) {
-        return "0 MB"
-    }
-
-    val megabytes = bytes.toDouble() / 1024.0 / 1024.0
-    return if (megabytes >= 1.0) {
-        "${formatMegabytes(megabytes)} MB"
-    } else {
-        val kilobytes = (bytes / 1024.0).toInt().coerceAtLeast(1)
-        "$kilobytes KB"
-    }
-}
-
-private fun formatMegabytes(value: Double): String {
-    return when {
-        value == 0.0 -> "0"
-        value < 100 -> String.format("%.1f", value)
-        else -> value.toInt().toString()
-    }
-}
-
-private fun List<CapturePreviewItem>.filteredBy(
-    filter: CapturePickerFilter,
-    selectedIds: Set<String>,
-): List<CapturePreviewItem> = when (filter) {
-    CapturePickerFilter.All -> this
-    CapturePickerFilter.Raw -> filter { it.fileType == CaptureFileType.Raw }
-    CapturePickerFilter.Jpeg -> filter { it.fileType == CaptureFileType.Jpeg }
-    CapturePickerFilter.Selected -> filter { it.id in selectedIds }
-}
-
-private fun UsbDebugLogEntry.toUiModel(): UsbDebugLogLine {
-    return UsbDebugLogLine(
-        id = id,
-        time = timestampMillis.toLocalDateTime().format(usbDebugTimeFormatter),
-        level = when (level) {
-            UsbDebugLogLevel.Debug -> "DEBUG"
-            UsbDebugLogLevel.Warn -> "WARN"
-            UsbDebugLogLevel.Error -> "ERROR"
-        },
-        tag = tag,
-        message = message,
-    )
-}
-
-private val usbDebugTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")

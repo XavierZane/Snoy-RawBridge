@@ -28,13 +28,13 @@ internal class TransferSessionTracker(
         expectedTotalCount = targetCount.coerceAtLeast(0)
     }
 
-    fun recordSuccess(savedFile: SavedIncomingFile): TransferFileRecord {
+    fun recordSuccess(originalFileName: String, savedFile: SavedIncomingFile): TransferFileRecord {
         successCount += 1
         totalBytes += savedFile.sizeBytes
         return TransferFileRecord(
             recordId = "record-${UUID.randomUUID()}",
             sessionId = sessionId,
-            originalFileName = savedFile.displayName,
+            originalFileName = originalFileName,
             savedFileName = savedFile.displayName,
             fileType = savedFile.fileType,
             status = TransferRecordStatus.Success,
@@ -70,7 +70,7 @@ internal class TransferSessionTracker(
     fun runningSession(): TransferSession {
         return TransferSession(
             sessionId = sessionId,
-            protocolLabel = "USB ${settings.usbModePreference.name}",
+            protocolLabel = "USB MTP",
             status = SessionLifecycleStatus.Running,
             targetDirectory = settings.saveRoot,
             startedAtEpochMillis = startedAtEpochMillis,
@@ -85,7 +85,7 @@ internal class TransferSessionTracker(
     fun finishedSession(status: SessionLifecycleStatus): TransferSession {
         return TransferSession(
             sessionId = sessionId,
-            protocolLabel = "USB ${settings.usbModePreference.name}",
+            protocolLabel = "USB MTP",
             status = status,
             targetDirectory = settings.saveRoot,
             startedAtEpochMillis = startedAtEpochMillis,

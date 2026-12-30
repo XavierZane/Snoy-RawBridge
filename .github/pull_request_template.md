@@ -8,7 +8,7 @@
 - [ ] `./gradlew assembleDebug`
 - [ ] `./gradlew test`
 - [ ] Manually checked key UI flow if UI changed
-- [ ] Manually checked USB-related flow if backend changed
+- [ ] Checked USB permission, MTP connection, and reconnection if the backend changed
 
 ## Impact
 
@@ -16,7 +16,8 @@
 - [ ] Settings
 - [ ] History
 - [ ] USB session / permissions
-- [ ] Thumbnail enumeration
+- [ ] Gallery filters, selection, and zoom
+- [ ] Thumbnail orientation and cache
 - [ ] Import pipeline
 - [ ] Storage / MediaStore
 

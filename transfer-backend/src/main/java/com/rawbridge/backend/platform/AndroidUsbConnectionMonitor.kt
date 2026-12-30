@@ -7,12 +7,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
-import android.os.Build
-import com.rawbridge.backend.config.UsbModePreference
+import androidx.core.content.ContextCompat
 import com.rawbridge.backend.debug.UsbDebugLogger
 import com.rawbridge.backend.platform.usb.CameraBrowseClient
-import com.rawbridge.backend.platform.usb.DebugMtpSimulator
-import com.rawbridge.backend.platform.usb.buildModeLabel
 import com.rawbridge.backend.platform.usb.selectRawBridgeCameraDevice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,14 +29,12 @@ internal class AndroidUsbConnectionMonitor(
     private val permissionIntent = PendingIntent.getBroadcast(
         appContext,
         30101,
-        Intent(ActionUsbPermission),
-        PendingIntent.FLAG_UPDATE_CURRENT or pendingIntentMutabilityFlag(),
+        Intent(ActionUsbPermission).setPackage(appContext.packageName),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    private val _snapshots = MutableStateFlow(disconnectedSnapshot(UsbModePreference.MTP))
+    private val _snapshots = MutableStateFlow(disconnectedSnapshot())
     override val snapshots: StateFlow<UsbConnectionSnapshot> = _snapshots.asStateFlow()
-
-    private var preferredMode: UsbModePreference = UsbModePreference.MTP
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -51,7 +46,7 @@ internal class AndroidUsbConnectionMonitor(
                     val pendingResult = goAsync()
                     monitorScope.launch {
                         try {
-                            _snapshots.value = safeBuildSnapshot(preferredMode)
+                            _snapshots.value = safeBuildSnapshot()
                         } finally {
                             pendingResult.finish()
                         }
@@ -67,79 +62,44 @@ internal class AndroidUsbConnectionMonitor(
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            appContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            appContext.registerReceiver(receiver, filter)
-        }
-        refreshAsync(preferredMode)
+        ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     override fun current(): UsbConnectionSnapshot = snapshots.value
 
-    override fun refresh(
-        preferredMode: UsbModePreference,
-    ): UsbConnectionSnapshot {
-        this.preferredMode = preferredMode
-        val snapshot = safeBuildSnapshot(preferredMode)
+    override fun refresh(): UsbConnectionSnapshot {
+        val snapshot = safeBuildSnapshot()
         _snapshots.value = snapshot
         return snapshot
     }
 
-    private fun safeBuildSnapshot(
-        preferredMode: UsbModePreference,
-    ): UsbConnectionSnapshot {
+    private fun safeBuildSnapshot(): UsbConnectionSnapshot {
         return runCatching {
-            buildSnapshot(preferredMode)
+            buildSnapshot()
         }.getOrElse { error ->
             UsbDebugLogger.e(DebugTag, "usb snapshot build failed", error)
             disconnectedSnapshot(
-                preferredMode = preferredMode,
                 unavailableReason = error.message ?: "USB 检测失败，请重新插拔数据线后再试。",
             )
         }
     }
 
-    private fun buildSnapshot(
-        preferredMode: UsbModePreference,
-    ): UsbConnectionSnapshot {
-        if (DebugMtpSimulator.isEnabled(appContext)) {
-            UsbDebugLogger.d(DebugTag, "snapshot source=simulated-mtp")
-            return UsbConnectionSnapshot(
-                isConnected = true,
-                deviceName = "Simulated Sony Camera",
-                usbModeLabel = "MTP (simulated)",
-                hasPermission = true,
-                isBrowsable = true,
-                protocolReady = true,
-                browseBackendLabel = "Debug simulated MTP",
-            )
-        }
+    private fun buildSnapshot(): UsbConnectionSnapshot {
         val device = usbManager.selectRawBridgeCameraDevice()
-            ?: return UsbConnectionSnapshot(
-                isConnected = false,
-                usbModeLabel = preferredMode.name,
-                hasPermission = false,
-                isBrowsable = false,
-                protocolReady = false,
-                browseBackendLabel = null,
-                unavailableReason = "未检测到通过 USB 连接的相机，请检查数据线和 OTG。",
-            )
+            ?: return disconnectedSnapshot()
 
         val hasPermission = usbManager.hasPermission(device)
         if (!hasPermission) {
             usbManager.requestPermission(device, permissionIntent)
         }
 
-        val fallbackModeLabel = usbManager.buildModeLabel(device, preferredMode)
         val probeResult = if (hasPermission) {
             runCatching {
-                browseClient.probe(device, preferredMode)
+                browseClient.probe(device)
             }.onFailure { error ->
                 UsbDebugLogger.e(
                     DebugTag,
-                    "usb probe failed device=${device.deviceName} mode=${preferredMode.name}",
+                    "usb probe failed device=${device.deviceName} mode=$MTP_MODE",
                     error,
                 )
             }.getOrNull()
@@ -150,22 +110,19 @@ internal class AndroidUsbConnectionMonitor(
         val unavailableReason = when {
             !hasPermission ->
                 "检测到相机，但还没有 USB 访问权限，请在系统弹窗中授权。"
-            probeResult != null && !probeResult.protocolReady ->
-                probeResult.errorMessage ?: defaultBrowseFailureReason(preferredMode)
-            probeResult == null && hasPermission ->
-                defaultBrowseFailureReason(preferredMode)
+            !protocolReady -> probeResult?.errorMessage ?: "MTP 连接失败，请检查相机的 USB 模式并重新检测。"
             else -> null
         }
 
         UsbDebugLogger.d(
             DebugTag,
-            "snapshot device=${device.deviceName} mode=${probeResult?.modeLabel ?: fallbackModeLabel} preferred=${preferredMode.name} hasPermission=$hasPermission protocolReady=$protocolReady backend=${probeResult?.browseBackendLabel ?: "none"}",
+            "snapshot device=${device.deviceName} mode=$MTP_MODE hasPermission=$hasPermission protocolReady=$protocolReady backend=${probeResult?.browseBackendLabel ?: "none"}",
         )
 
         return UsbConnectionSnapshot(
             isConnected = true,
             deviceName = device.productName ?: buildFallbackDeviceName(device),
-            usbModeLabel = probeResult?.modeLabel ?: fallbackModeLabel,
+            usbModeLabel = MTP_MODE.takeIf { protocolReady },
             hasPermission = hasPermission,
             isBrowsable = protocolReady,
             protocolReady = protocolReady,
@@ -180,39 +137,10 @@ internal class AndroidUsbConnectionMonitor(
             .ifBlank { "USB Camera ${device.vendorId}:${device.productId}" }
     }
 
-    private fun pendingIntentMutabilityFlag(): Int {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            PendingIntent.FLAG_IMMUTABLE
-        } else {
-            0
-        }
-    }
-
-    private fun defaultBrowseFailureReason(
-        preferredMode: UsbModePreference,
-    ): String {
-        return "USB 已连接，但低层 MTP 探测失败，请重新检测或查看调试日志。"
-    }
-
-    private fun refreshAsync(preferredMode: UsbModePreference) {
-        monitorScope.launch {
-            _snapshots.value = safeBuildSnapshot(preferredMode)
-        }
-    }
-
     private fun disconnectedSnapshot(
-        preferredMode: UsbModePreference,
         unavailableReason: String = "未检测到通过 USB 连接的相机，请检查数据线和 OTG。",
     ): UsbConnectionSnapshot {
-        return UsbConnectionSnapshot(
-            isConnected = false,
-            usbModeLabel = preferredMode.name,
-            hasPermission = false,
-            isBrowsable = false,
-            protocolReady = false,
-            browseBackendLabel = null,
-            unavailableReason = unavailableReason,
-        )
+        return UsbConnectionSnapshot(isConnected = false, unavailableReason = unavailableReason)
     }
 
     private companion object {

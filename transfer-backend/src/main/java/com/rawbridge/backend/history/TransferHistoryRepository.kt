@@ -20,7 +20,7 @@ interface TransferHistoryRepository {
         lastErrorMessage: String? = null,
     )
 
-    suspend fun appendRecord(record: TransferFileRecord)
+    suspend fun recordProgress(session: TransferSession, record: TransferFileRecord)
 
     suspend fun clearAll()
 }

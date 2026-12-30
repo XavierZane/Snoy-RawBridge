@@ -49,22 +49,22 @@ internal class RoomTransferHistoryRepository(
     }
 
     override suspend fun upsertSession(session: TransferSession) {
-        historyDao.upsertSession(
-            TransferSessionEntity(
-                sessionId = session.sessionId,
-                protocolLabel = session.protocolLabel,
-                status = session.status.name,
-                targetDirectory = session.targetDirectory,
-                startedAtEpochMillis = session.startedAtEpochMillis,
-                finishedAtEpochMillis = session.finishedAtEpochMillis,
-                totalCount = session.totalCount,
-                successCount = session.successCount,
-                failedCount = session.failedCount,
-                totalBytes = session.totalBytes,
-                lastErrorMessage = session.lastErrorMessage,
-            ),
-        )
+        historyDao.upsertSession(session.toEntity())
     }
+
+    private fun TransferSession.toEntity() = TransferSessionEntity(
+        sessionId = sessionId,
+        protocolLabel = protocolLabel,
+        status = status.name,
+        targetDirectory = targetDirectory,
+        startedAtEpochMillis = startedAtEpochMillis,
+        finishedAtEpochMillis = finishedAtEpochMillis,
+        totalCount = totalCount,
+        successCount = successCount,
+        failedCount = failedCount,
+        totalBytes = totalBytes,
+        lastErrorMessage = lastErrorMessage,
+    )
 
     override suspend fun finishSession(
         sessionId: String,
@@ -88,8 +88,9 @@ internal class RoomTransferHistoryRepository(
         )
     }
 
-    override suspend fun appendRecord(record: TransferFileRecord) {
-        historyDao.insertRecord(
+    override suspend fun recordProgress(session: TransferSession, record: TransferFileRecord) {
+        historyDao.recordProgress(
+            session.toEntity(),
             TransferFileRecordEntity(
                 recordId = record.recordId,
                 sessionId = record.sessionId,

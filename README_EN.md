@@ -1,122 +1,55 @@
 <div align="center">
-  <p>
-    <img
-      src="./icon.svg"
-      alt="Snoy-RawBridge icon"
-      width="132"
-      style="border-radius: 50%;"
-    />
-  </p>
-  <h1>Snoy-RawBridge</h1>
-  <p>
-    <a href="./README_EN.md">English</a> |
-    <a href="./README.md">简体中文</a>
-  </p>
+  <img src="./icon.svg" alt="Sony RAWBridge" width="112" />
+  <h1>Sony RAWBridge</h1>
+  <a href="./README.md">简体中文</a> · <a href="./README_EN.md">English</a>
 </div>
 
-Snoy-RawBridge is an Android app for browsing Sony camera media over USB and importing selected RAW / JPEG originals on demand.
+Sony RAWBridge lets you browse photos on a Sony camera and import selected RAW and JPEG originals to Android over **USB MTP**. Browsing and importing work without a network connection. Wired browsing and RAW import have been tested with the Sony α7 III (ILCE-7M3).
 
-It is built around a wired workflow with thumbnail-first browsing, MTP as the only transfer path, and no full-card mirroring to the phone.
+**[Download the 1.1.0 APK](https://github.com/XavierZane/Snoy-RawBridge/releases/download/v1.1.0/Sony-RAWBridge-1.1.0.apk)** · [User guide in Chinese](使用文档.md) · [Release notes in Chinese](RELEASE_NOTES_v1.1.0.md) · [Report a problem](https://github.com/XavierZane/Snoy-RawBridge/issues)
 
-## Overview
+## Getting started
 
-Snoy-RawBridge is designed for photographers who want a direct, selective import workflow from a Sony camera to Android.
+1. Use an Android 8.0 or newer phone with USB Host / OTG and a data-capable USB cable.
+2. Set the **camera** to **MTP**, connect it to the phone, open Sony RAWBridge and grant USB access. The app detects the camera automatically. The default settings are ready to use.
+3. Tap a photo for a full-screen preview. Tap the multi-select icon at the top right, select photos, tap the count (已选 X 张) to review them, then tap 导入所选 to import.
+4. Open 记录 to check results and file locations. The default folders use the import date and file type, for example `Pictures/RAWBridge/2026-12-31/RAW/`.
 
-Instead of copying everything up front, the app first opens a USB browse session, enumerates camera-side media, renders thumbnails or embedded previews, and only transfers original files after the user explicitly selects them.
+## Features and limitations
 
-This keeps the experience closer to a utility tool:
-- connect the camera
-- browse what is on the card
-- select only what matters
-- import the original files when needed
+| Feature | Behavior |
+| --- | --- |
+| Gallery | Choose 2, 3 or 5 columns. The default is 3 and the app remembers your choice. Filter by all photos, RAW, JPEG or selected items. |
+| Preview | Tap to view, double-tap or pinch to zoom, and drag to pan. Detail depends on the thumbnail supplied by the camera. |
+| Orientation | When orientation is missing, the app tries to read the first 4 KB of the original. If unavailable, it keeps the thumbnail as supplied. |
+| Selection | Select individually or by filter. Review RAW and JPEG selections together. Finish multi-select to preview without changing the selection. |
+| Import | Full originals transfer only on request. Follow batch progress, stop a transfer and check successes and failures. The app renames conflicting destination files. |
+| History | Filter the latest 100 file records and expand an entry to see the saved path or error. Clearing history keeps your photos. |
+| Cache | Thumbnails persist across connections by default. View usage, clear them manually or enable automatic cleanup on disconnect. Clear the cache if card formatting causes filenames to repeat. |
+| Settings | Choose the save location, date and file-type folders, cache behavior and light, dark or system theme. |
 
-## Features
+The app scans the camera directory again on reconnect and displays results progressively. Cached previews still require a connected camera. Video import, wireless transfer and remote capture are outside the current feature set. Android 10 and later use MediaStore. Android 8–9 use the app-specific external pictures directory. Some gallery apps do not display RAW files, so check the path in 记录.
 
-- Wired USB workflow for Android USB Host / OTG devices
-- Sony camera oriented media browsing and import flow
-- MTP-only transfer mode
-- Thumbnail-first gallery rendering for RAW and JPEG media
-- Multi-select, filtered selection, and batch import
-- Import progress, stop action, and history records
-- Configurable save root, date folders, and RAW / JPEG split storage
-- Session thumbnail cache cleared when the session ends or disconnects
-- Light, dark, and follow-system theme support
+## Development
 
-## How It Works
-
-- The app detects the connected camera through Android USB Host APIs.
-- It requests USB permission and probes the available browse mode.
-- It enumerates media objects from the camera instead of copying the whole card.
-- It shows JPEG thumbnails or RAW embedded previews first.
-- It transfers original RAW / JPEG files only after the user selects them and starts import.
-- Imported files are written through MediaStore so they are visible to system gallery and file apps.
-
-## Quick Start
-
-Requirements:
-- Android 8.0+ (`minSdk 26`)
-- Android device with USB Host / OTG support
-- Sony camera connected with a data-capable USB cable
-
-Build debug:
-
-```bash
-./gradlew assembleDebug
-```
-
-Windows:
+Use JDK 17, Android SDK 36 and the included Gradle Wrapper. These Windows commands assume a connected debugging device. On macOS or Linux use `./gradlew` and forward slashes.
 
 ```powershell
-.\gradlew.bat assembleDebug
-```
-
-Build release:
-
-```powershell
-.\gradlew.bat :app:assembleRelease
-.\gradlew.bat :app:bundleRelease
-```
-
-Install to device:
-
-```powershell
+.\gradlew.bat :app:assembleDebug
 adb install -r app\build\outputs\apk\debug\app-debug.apk
-adb install -r app\build\outputs\apk\release\app-release.apk
+.\gradlew.bat :app:testDebugUnitTest :transfer-backend:testDebugUnitTest :app:lintDebug :transfer-backend:lintDebug
 ```
 
-## Documentation
+- Debug builds use `com.rawbridge.app.debug` and release builds use `com.rawbridge.app`. In-place updates require matching signatures.
+- Run `.\gradlew.bat :app:connectedDebugAndroidTest` with an unlocked test device for UI tests.
+- Run `.\gradlew.bat :app:assembleRelease :app:bundleRelease` for APK and AAB builds. Configure local `keystore.properties` and the matching keystore to sign both artifacts. Without this configuration, release builds are unsigned.
 
-- [使用文档.md](使用文档.md)
+## Project layout
 
-## Tech Stack
+- `app/` contains the Kotlin, Jetpack Compose and Material 3 UI. Coil renders previews and DataStore persists UI preferences.
+- `transfer-backend/` implements MTP over Android USB Host bulk transfers, catalog scans, the thumbnail cache, foreground imports, media storage and Room history.
+- `gradle/` contains build tooling and the version catalog. `icon.svg` is the icon source.
 
-- Kotlin
-- Jetpack Compose
-- Material 3
-- Android USB Host APIs
-- MTP browse and import flow
-- Room
-- DataStore
-- Coil
+## Project and license
 
-## Project Structure
-
-```text
-app/                Android UI app
-transfer-backend/   USB session, import pipeline, storage, settings, history
-gradle/             Gradle wrapper and version catalog
-icon.svg            Source icon asset
-```
-
-## Compatibility Notes
-
-- MTP is the only supported and recommended transfer mode.
-- Large media cards still depend on camera-side enumeration speed, even with incremental thumbnail publishing.
-
-## Author
-
-- GitHub: [XavierZane / Snoy-RawBridge](https://github.com/XavierZane/Snoy-RawBridge)
-
-## License
-
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+[XavierZane / Snoy-RawBridge](https://github.com/XavierZane/Snoy-RawBridge) is licensed under [Apache License 2.0](LICENSE).

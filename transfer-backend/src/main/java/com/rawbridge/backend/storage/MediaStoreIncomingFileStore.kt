@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.annotation.RequiresApi
 import com.rawbridge.backend.debug.UsbDebugLogger
 import java.io.File
 import java.io.IOException
@@ -20,6 +21,8 @@ internal class MediaStoreIncomingFileStore(
     override suspend fun saveIncomingFile(
         request: SaveIncomingFileRequest,
         source: InputStream,
+        expectedBytes: Long,
+        checkActive: () -> Unit,
     ): SavedIncomingFile = withContext(Dispatchers.IO) {
         val fileType = StoragePolicyPlanner.detectFileType(request.originalFileName)
         val relativePath = StoragePolicyPlanner.buildRelativePath(
@@ -28,50 +31,25 @@ internal class MediaStoreIncomingFileStore(
             receivedAt = request.receivedAt,
         )
 
-        val tempFile = File(appContext.cacheDir, "incoming-${System.nanoTime()}.part")
-        val byteCount = source.use { input ->
-            tempFile.outputStream().use { output -> input.copyTo(output) }
-        }
-        UsbDebugLogger.d(
-            DebugTag,
-            "save incoming file staging-ready name=${request.originalFileName} bytes=$byteCount relativePath=$relativePath fileType=$fileType",
-        )
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                saveWithMediaStore(
-                    request = request,
-                    tempFile = tempFile,
-                    relativePath = relativePath,
-                    fileType = fileType,
-                    byteCount = byteCount,
-                )
-            } else {
-                saveLegacyFallback(
-                    request = request,
-                    tempFile = tempFile,
-                    relativePath = relativePath,
-                    fileType = fileType,
-                    byteCount = byteCount,
-                )
-            }
-        } finally {
-            tempFile.delete()
+        checkActive()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            saveWithMediaStore(request, source, relativePath, fileType, expectedBytes, checkActive)
+        } else {
+            saveLegacyFallback(request, source, relativePath, fileType, expectedBytes, checkActive)
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun saveWithMediaStore(
         request: SaveIncomingFileRequest,
-        tempFile: File,
+        source: InputStream,
         relativePath: String,
         fileType: StoredFileType,
         byteCount: Long,
+        checkActive: () -> Unit,
     ): SavedIncomingFile {
         val resolver = appContext.contentResolver
-        val collection = mediaStoreCollection(
-            fileType = fileType,
-            relativePath = relativePath,
-        )
+        val collection = mediaStoreCollection(relativePath, fileType)
         val displayName = StoragePolicyPlanner.resolveConflict(
             originalFileName = request.originalFileName,
             nameExists = { candidate ->
@@ -102,15 +80,22 @@ internal class MediaStoreIncomingFileStore(
 
         try {
             resolver.openOutputStream(uri, "w")?.use { output ->
-                tempFile.inputStream().use { input -> input.copyTo(output) }
+                copyVerified(source, output, byteCount, checkActive)
             } ?: throw IOException("无法打开 MediaStore 输出流。")
 
-            resolver.update(
+            checkActive()
+            resolver.openFileDescriptor(uri, "r")?.use { descriptor ->
+                val actual = descriptor.statSize
+                if (actual >= 0 && actual != byteCount) throw IOException("保存后的文件大小不符")
+            }
+            checkActive()
+            val published = resolver.update(
                 uri,
                 ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
                 null,
                 null,
             )
+            if (published != 1) throw IOException("无法发布已保存的文件")
             UsbDebugLogger.d(
                 DebugTag,
                 "save incoming file mediastore-success name=$displayName bytes=$byteCount uri=$uri",
@@ -136,10 +121,11 @@ internal class MediaStoreIncomingFileStore(
 
     private fun saveLegacyFallback(
         request: SaveIncomingFileRequest,
-        tempFile: File,
+        source: InputStream,
         relativePath: String,
         fileType: StoredFileType,
         byteCount: Long,
+        checkActive: () -> Unit,
     ): SavedIncomingFile {
         val root = appContext.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
             ?: throw IOException("无法访问应用外部图片目录。")
@@ -155,7 +141,15 @@ internal class MediaStoreIncomingFileStore(
         )
 
         val targetFile = File(targetDirectory, displayName)
-        tempFile.copyTo(targetFile, overwrite = false)
+        if (!targetFile.createNewFile()) throw IOException("目标文件已存在")
+        try {
+            targetFile.outputStream().use { copyVerified(source, it, byteCount, checkActive) }
+            if (targetFile.length() != byteCount) throw IOException("保存后的文件大小不符")
+            checkActive()
+        } catch (error: Throwable) {
+            targetFile.delete()
+            throw error
+        }
         MediaScannerConnection.scanFile(
             appContext,
             arrayOf(targetFile.absolutePath),
@@ -176,15 +170,13 @@ internal class MediaStoreIncomingFileStore(
         )
     }
 
-    private fun mediaStoreCollection(
-        fileType: StoredFileType,
-        relativePath: String,
-    ): Uri {
-        return when (StoragePolicyPlanner.mediaStoreCollectionKind(fileType, relativePath)) {
-            StorageMediaCollection.Images ->
-                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            StorageMediaCollection.Files ->
-                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun mediaStoreCollection(relativePath: String, fileType: StoredFileType): Uri {
+        // Android rejects inserts into Pictures via Files, including Sony ARW originals.
+        return if (StoragePolicyPlanner.useImageCollection(relativePath, fileType)) {
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
     }
 

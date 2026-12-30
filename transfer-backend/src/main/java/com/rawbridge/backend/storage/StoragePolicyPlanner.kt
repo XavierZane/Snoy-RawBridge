@@ -18,7 +18,11 @@ object StoragePolicyPlanner {
         "music",
         "podcasts",
     )
-    private val imagePublicRootSegments = setOf("pictures", "dcim")
+
+    internal fun useImageCollection(relativePath: String, type: StoredFileType): Boolean {
+        val root = relativePath.substringBefore('/').lowercase()
+        return type != StoredFileType.OTHER && (root == "pictures" || root == "dcim")
+    }
 
     fun detectFileType(fileName: String): StoredFileType {
         return when (fileName.substringAfterLast('.', "").lowercase()) {
@@ -83,18 +87,6 @@ object StoragePolicyPlanner {
         }
     }
 
-    fun mediaStoreCollectionKind(
-        fileType: StoredFileType,
-        relativePath: String,
-    ): StorageMediaCollection {
-        val root = relativePath.trimStart('/').substringBefore('/').lowercase()
-        return if (root in imagePublicRootSegments) {
-            StorageMediaCollection.Images
-        } else {
-            StorageMediaCollection.Files
-        }
-    }
-
     fun resolveConflict(
         originalFileName: String,
         nameExists: (String) -> Boolean,
@@ -120,9 +112,4 @@ object StoragePolicyPlanner {
             attempt += 1
         }
     }
-}
-
-enum class StorageMediaCollection {
-    Images,
-    Files,
 }

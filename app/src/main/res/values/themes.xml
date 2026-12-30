@@ -1,6 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.RawBridge" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar">
-        <item name="android:forceDarkAllowed">false</item>
-    </style>
+    <style name="Theme.RawBridge" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
 </resources>

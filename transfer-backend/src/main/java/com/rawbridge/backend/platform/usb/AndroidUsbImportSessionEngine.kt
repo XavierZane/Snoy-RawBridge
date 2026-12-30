@@ -3,28 +3,26 @@ package com.rawbridge.backend.platform.usb
 import android.content.Context
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import com.rawbridge.backend.config.TransferSettingsRepository
 import com.rawbridge.backend.debug.UsbDebugLogger
+import com.rawbridge.backend.platform.MTP_MODE
 import com.rawbridge.backend.platform.UsbConnectionMonitor
 import com.rawbridge.backend.storage.StoredFileType
 import java.io.File
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal class AndroidUsbImportSessionEngine(
     context: Context,
+    private val settingsRepository: TransferSettingsRepository,
     private val usbConnectionMonitor: UsbConnectionMonitor,
     private val browseClient: CameraBrowseClient,
 ) : UsbImportSessionEngine {
@@ -34,45 +32,36 @@ internal class AndroidUsbImportSessionEngine(
     private val _state = MutableStateFlow<UsbImportSessionState>(UsbImportSessionState.Stopped)
     override val state: StateFlow<UsbImportSessionState> = _state.asStateFlow()
 
-    // A single receiver service persists files. Unlike SharedFlow, this queue keeps events
-    // produced before its collector has started, so a completed USB read reaches storage.
-    private val eventQueue = Channel<UsbImportSessionEvent>(
-        capacity = EventQueueCapacity,
-    )
-    override val events: Flow<UsbImportSessionEvent> = eventQueue.receiveAsFlow()
-
     private val _catalog = MutableStateFlow<List<UsbCameraCatalogItem>>(emptyList())
     override val catalog: StateFlow<List<UsbCameraCatalogItem>> = _catalog.asStateFlow()
 
     private val sessionMutex = Mutex()
-    private val catalogScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var catalogIndex = CameraCatalog()
+    @Volatile private var visibleIds = emptyList<String>()
 
     private var activeRequest: UsbImportSessionStartRequest? = null
     private var activeDeviceName: String? = null
     private var activeDevice: UsbDevice? = null
     private var activeSession: CameraBrowseSession? = null
-    private var sessionCacheDir: File? = null
+    private val previewCache by lazy { PreviewCache(appContext.cacheDir) }
     private var sessionGeneration: Long = 0L
-    private var catalogRefreshJob: Job? = null
-    private var catalogScanToken: Long = 0L
 
     @Volatile
     private var stopRequested: Boolean = false
 
     override suspend fun start(request: UsbImportSessionStartRequest) {
-        cancelCatalogRefresh()
         sessionMutex.withLock {
             val generation = beginNewSession(request)
             _state.value = UsbImportSessionState.Starting(request)
             UsbDebugLogger.d(
                 DebugTag,
-                "engine start requested mode=${request.settings.usbModePreference.name} generation=$generation",
+                "engine start requested mode=$MTP_MODE generation=$generation",
             )
 
             runCatching {
                 startInternal(request, generation)
             }.onFailure { error ->
-                rethrowImportCancellation(error)
                 UsbDebugLogger.e(DebugTag, "engine start failed generation=$generation", error)
                 failActiveSession(
                     request = request,
@@ -85,122 +74,97 @@ internal class AndroidUsbImportSessionEngine(
     }
 
     override suspend fun refreshCatalog() {
-        if (catalogRefreshJob?.isActive == true) {
-            UsbDebugLogger.d(DebugTag, "refreshCatalog skipped reason=scan-already-running")
-            return
-        }
-        cancelCatalogRefresh()
         sessionMutex.withLock {
             val request = activeRequest ?: return
             val generation = sessionGeneration
             if (!isSessionActive(generation)) return
 
             UsbDebugLogger.d(DebugTag, "refreshCatalog requested generation=$generation")
-            launchCatalogRefresh(request, generation)
+            runCatching {
+                refreshCatalogInternal(request, generation)
+            }.onFailure { error ->
+                UsbDebugLogger.e(DebugTag, "refreshCatalog failed generation=$generation", error)
+                failActiveSession(
+                    request = request,
+                    reason = error.message ?: "刷新相机图库失败。",
+                    generation = generation,
+                    clearCatalog = false,
+                )
+            }
         }
     }
 
-    override suspend fun importSelected(captureIds: List<String>) {
-        // PTP/MTP permits only one active transaction. Prefer the user's file read over a
-        // background catalog scan, then hold the shared session while importing.
-        cancelCatalogRefresh()
+    override suspend fun importSelected(
+        captureIds: List<String>,
+        onEvent: suspend (UsbImportSessionEvent, checkActive: () -> Unit) -> Unit,
+    ) {
         sessionMutex.withLock {
             val request = activeRequest ?: return
             val generation = sessionGeneration
             if (!isSessionActive(generation)) return
 
-            val targets = _catalog.value.filter { it.id in captureIds }
+            val selection = captureIds.toHashSet()
+            val targets = _catalog.value.filter { it.id in selection }
+            val context = currentCoroutineContext()
+            val checkActive = {
+                context.ensureActive()
+                if (stopRequested) throw CancellationException("已停止导入")
+            }
             if (targets.isEmpty()) {
                 UsbDebugLogger.w(DebugTag, "import skipped reason=no-targets selected=${captureIds.size}")
                 return
             }
 
             val deviceName = activeDeviceName.orEmpty()
-            val modeLabel = usbConnectionMonitor.current().usbModeLabel
-                ?: request.settings.usbModePreference.name
+            val modeLabel = MTP_MODE
 
-            targets.forEachIndexed { index, item ->
-                if (!isSessionActive(generation)) return
-
-                UsbDebugLogger.d(
-                    DebugTag,
-                    "import start id=${item.id} handle=${item.objectHandle} name=${item.fileName} expectedBytes=${item.sizeBytes}",
-                )
-                _state.value = UsbImportSessionState.Importing(
-                    deviceName = deviceName,
-                    usbModeLabel = modeLabel,
-                    captureId = item.id,
-                    currentFileName = item.fileName,
-                    currentIndex = index + 1,
-                    totalCount = targets.size,
-                )
-
-                val stagingFile = File.createTempFile(
-                    "rawbridge-import-",
-                    ".part",
-                    appContext.cacheDir,
-                )
-                try {
-                    val result = readObjectToStaging(
-                        request = request,
-                        generation = generation,
-                        item = item,
-                        stagingFile = stagingFile,
-                    )
-                    UsbDebugLogger.d(
-                        DebugTag,
-                        "import ok handle=${item.objectHandle} file=${item.fileName} bytes=${result.bytesRead} via=${result.operationLabel}",
-                    )
-                    if (!isSessionActive(generation)) {
-                        stagingFile.delete()
-                        return
-                    }
-                    eventQueue.send(
-                        UsbImportSessionEvent.FileImported(
+            try {
+                importBatch(
+                    targets, appContext.cacheDir, checkActive,
+                    beforeRead = { index, item ->
+                        _state.value = UsbImportSessionState.Importing(
+                            deviceName = deviceName,
+                            usbModeLabel = modeLabel,
                             captureId = item.id,
-                            fileName = item.fileName,
-                            stagingPath = stagingFile.absolutePath,
-                            sizeBytes = result.bytesRead,
-                        ),
-                    )
-                } catch (error: Throwable) {
-                    rethrowImportCancellation(error)
-                    stagingFile.delete()
-                    if (!isSessionActive(generation)) return
-                    UsbDebugLogger.e(
-                        DebugTag,
-                        "import failed handle=${item.objectHandle} file=${item.fileName}",
-                        error,
-                    )
-                    eventQueue.send(
-                        UsbImportSessionEvent.FileImportFailed(
-                            captureId = item.id,
-                            fileName = item.fileName,
-                            reason = error.message ?: "导入过程中发生未知错误。",
-                        ),
-                    )
+                            currentFileName = item.fileName,
+                            currentIndex = index + 1,
+                            totalCount = targets.size,
+                        )
+                    },
+                    read = { item, file ->
+                        readObjectToStaging(request, generation, item, file, checkActive)
+                    },
+                    deliver = { event -> onEvent(event, checkActive) },
+                )
+            } catch (cancelled: CancellationException) {
+                if (!stopRequested) throw cancelled
+            } finally {
+                if (isSessionActive(generation) && _state.value is UsbImportSessionState.Importing) {
+                    _state.value = UsbImportSessionState.Ready(deviceName, modeLabel)
                 }
             }
-
-            if (!isSessionActive(generation)) return
-            _state.value = UsbImportSessionState.Ready(
-                deviceName = deviceName,
-                usbModeLabel = modeLabel,
-            )
         }
     }
 
     override suspend fun stop() {
         stopRequested = true
-        cancelCatalogRefresh()
         sessionMutex.withLock {
             sessionGeneration += 1L
             activeRequest = null
+            catalogIndex = CameraCatalog()
+            visibleIds = emptyList()
             activeDeviceName = null
             activeDevice = null
             _catalog.value = emptyList()
             closeActiveSession()
-            clearSessionCache()
+            // The user may have saved a different cleanup preference after connecting.
+            try {
+                if (settingsRepository.current().clearPreviewCacheOnDisconnect && !previewCache.clear()) {
+                    UsbDebugLogger.w(DebugTag, "部分缩略图缓存未能删除")
+                }
+            } catch (error: java.io.IOException) {
+                UsbDebugLogger.w(DebugTag, "无法读取清理设置，保留缩略图缓存")
+            }
             _state.value = UsbImportSessionState.Stopped
         }
     }
@@ -210,31 +174,34 @@ internal class AndroidUsbImportSessionEngine(
         generation: Long,
         item: UsbCameraCatalogItem,
         stagingFile: File,
+        checkActive: () -> Unit,
     ): CameraReadResult {
-        val primarySession = ensureActiveSession(request, generation) ?: error("USB 会话不可用。")
+        val primarySession = ensureActiveSession(request) ?: error("USB 会话不可用。")
         return runCatching {
             withContext(Dispatchers.IO) {
                 primarySession.readObjectToFile(
                     handle = item.objectHandle,
                     expectedSizeBytes = item.sizeBytes,
                     target = stagingFile,
+                    checkActive = checkActive,
                 )
             }
         }.recoverCatching { error ->
-            rethrowImportCancellation(error)
-            requireImportRetryAllowed(isSessionActive(generation))
+            if (error is CancellationException) throw error
+            checkActive()
             UsbDebugLogger.w(
                 DebugTag,
                 "import retry requested handle=${item.objectHandle} file=${item.fileName} reason=${error.message.orEmpty()}",
             )
-            reopenActiveSession(request, generation)
-            requireImportRetryAllowed(isSessionActive(generation))
-            val retrySession = ensureActiveSession(request, generation) ?: error("USB 会话重建失败。")
+            reopenActiveSession(generation)
+            checkActive()
+            val retrySession = ensureActiveSession(request) ?: error("USB 会话重建失败。")
             withContext(Dispatchers.IO) {
                 retrySession.readObjectToFile(
                     handle = item.objectHandle,
                     expectedSizeBytes = item.sizeBytes,
                     target = stagingFile,
+                    checkActive = checkActive,
                 )
             }
         }.getOrThrow()
@@ -267,9 +234,8 @@ internal class AndroidUsbImportSessionEngine(
             return
         }
 
-        val simulated = DebugMtpSimulator.isEnabled(appContext)
         val device = selectCameraDevice()
-        if (!simulated && device == null) {
+        if (device == null) {
             _state.value = UsbImportSessionState.Error(
                 reason = "未找到可用相机设备。",
                 request = request,
@@ -278,8 +244,7 @@ internal class AndroidUsbImportSessionEngine(
         }
 
         val session = withContext(Dispatchers.IO) {
-            if (simulated) DebugMtpSimulator.openSession()
-            else browseClient.openSession(requireNotNull(device), request.settings.usbModePreference)
+            browseClient.openSession(device)
         }
         if (!isSessionActive(generation)) {
             session.close()
@@ -289,50 +254,21 @@ internal class AndroidUsbImportSessionEngine(
         activeDevice = device
         activeSession = session
         activeDeviceName = snapshot.deviceName ?: "USB Camera"
-        ensureSessionCacheDirectory()
+        refreshCatalogInternal(request, generation)
+        if (!isSessionActive(generation)) return
+
         _state.value = UsbImportSessionState.Ready(
             deviceName = activeDeviceName.orEmpty(),
-            usbModeLabel = snapshot.usbModeLabel ?: request.settings.usbModePreference.name,
+            usbModeLabel = MTP_MODE,
         )
-        launchCatalogRefresh(request, generation)
-    }
-
-    private fun launchCatalogRefresh(
-        request: UsbImportSessionStartRequest,
-        generation: Long,
-    ) {
-        val scanToken = ++catalogScanToken
-        catalogRefreshJob = catalogScope.launch {
-            sessionMutex.withLock {
-                if (!isCatalogScanActive(generation, scanToken)) return@withLock
-                runCatching {
-                    refreshCatalogInternal(request, generation, scanToken)
-                }.onFailure { error ->
-                    if (error is CancellationException) throw error
-                    UsbDebugLogger.e(
-                        DebugTag,
-                        "background refreshCatalog failed generation=$generation; session remains ready for import",
-                        error,
-                    )
-                }
-            }
-        }
-    }
-
-    private fun cancelCatalogRefresh() {
-        catalogScanToken += 1L
-        val job = catalogRefreshJob ?: return
-        catalogRefreshJob = null
-        job.cancel()
     }
 
     private suspend fun refreshCatalogInternal(
         request: UsbImportSessionStartRequest,
         generation: Long,
-        scanToken: Long? = null,
     ) {
-        val session = ensureActiveSession(request, generation) ?: return
-        val modeLabel = usbConnectionMonitor.current().usbModeLabel ?: request.settings.usbModePreference.name
+        val session = ensureActiveSession(request) ?: return
+        val modeLabel = MTP_MODE
         val publishIncrementally = _catalog.value.isEmpty()
         val items = withContext(Dispatchers.IO) {
             enumerateCatalog(
@@ -341,10 +277,8 @@ internal class AndroidUsbImportSessionEngine(
                 modeLabel = modeLabel,
                 generation = generation,
                 publishIncrementally = publishIncrementally,
-                shouldContinue = { scanToken == null || isCatalogScanActive(generation, scanToken) },
             )
         }
-        if (scanToken != null && !isCatalogScanActive(generation, scanToken)) return
         if (!isSessionActive(generation)) return
 
         if (!publishIncrementally || _catalog.value != items) {
@@ -364,9 +298,7 @@ internal class AndroidUsbImportSessionEngine(
 
     private suspend fun ensureActiveSession(
         request: UsbImportSessionStartRequest,
-        generation: Long,
     ): CameraBrowseSession? {
-        if (!isSessionActive(generation)) return null
         val snapshot = usbConnectionMonitor.current()
         if (!snapshot.isReadyToBrowse) {
             _catalog.value = emptyList()
@@ -381,9 +313,8 @@ internal class AndroidUsbImportSessionEngine(
         val currentSession = activeSession
         if (currentSession != null) return currentSession
 
-        val simulated = DebugMtpSimulator.isEnabled(appContext)
         val device = selectCameraDevice()
-        if (!simulated && device == null) {
+        if (device == null) {
             _state.value = UsbImportSessionState.Error(
                 reason = "未找到可用相机设备。",
                 request = request,
@@ -392,27 +323,21 @@ internal class AndroidUsbImportSessionEngine(
         }
 
         return runCatching {
-            val session = withContext(Dispatchers.IO) {
-                if (simulated) DebugMtpSimulator.openSession()
-                else browseClient.openSession(requireNotNull(device), request.settings.usbModePreference)
+            withContext(Dispatchers.IO) {
+                browseClient.openSession(device)
+            }.also { session ->
+                activeDevice = device
+                activeSession = session
+                activeDeviceName = snapshot.deviceName ?: activeDeviceName ?: "USB Camera"
+                UsbDebugLogger.d(
+                    DebugTag,
+                    "session reopened for active engine device=${device.deviceName}",
+                )
             }
-            if (!isSessionActive(generation)) {
-                session.close()
-                return null
-            }
-            activeDevice = device
-            activeSession = session
-            activeDeviceName = snapshot.deviceName ?: activeDeviceName ?: "USB Camera"
-            UsbDebugLogger.d(
-                DebugTag,
-                "session reopened for active engine device=${device?.deviceName ?: "simulated"}",
-            )
-            session
         }.getOrElse { error ->
-            rethrowImportCancellation(error)
             UsbDebugLogger.e(
                 DebugTag,
-                "ensureActiveSession failed device=${device?.deviceName ?: "simulated"} mode=${request.settings.usbModePreference.name}",
+                "ensureActiveSession failed device=${device.deviceName} mode=$MTP_MODE",
                 error,
             )
             _state.value = UsbImportSessionState.Error(
@@ -423,18 +348,12 @@ internal class AndroidUsbImportSessionEngine(
         }
     }
 
-    private suspend fun reopenActiveSession(
-        request: UsbImportSessionStartRequest,
-        generation: Long,
-    ) {
+    private suspend fun reopenActiveSession(generation: Long) {
         if (!isSessionActive(generation)) return
         closeActiveSession()
-        val simulated = DebugMtpSimulator.isEnabled(appContext)
-        val device = selectCameraDevice()
-        if (!simulated && device == null) error("未找到可用相机设备。")
+        val device = selectCameraDevice() ?: error("未找到可用相机设备。")
         val session = withContext(Dispatchers.IO) {
-            if (simulated) DebugMtpSimulator.openSession()
-            else browseClient.openSession(requireNotNull(device), request.settings.usbModePreference)
+            browseClient.openSession(device)
         }
         if (!isSessionActive(generation)) {
             session.close()
@@ -453,22 +372,13 @@ internal class AndroidUsbImportSessionEngine(
         modeLabel: String,
         generation: Long,
         publishIncrementally: Boolean,
-        shouldContinue: () -> Boolean,
     ): List<UsbCameraCatalogItem> {
         UsbDebugLogger.d(
             DebugTag,
             "enumerateCatalog start device=${device?.deviceName ?: "unknown"} mode=$modeLabel generation=$generation incremental=$publishIncrementally",
         )
-        val cacheDir = ensureSessionCacheDirectory()
-        val previewByKey = linkedMapOf<String, String>()
-        val rows = mutableListOf<CatalogRow>()
-        val visitedHandles = mutableSetOf<Int>()
-        val publisher = CatalogProgressPublisher(
-            generation = generation,
-            enabled = publishIncrementally,
-            rows = rows,
-            previewByKey = previewByKey,
-        )
+        val index = CameraCatalog()
+        val publisher = CatalogProgressPublisher(generation, publishIncrementally, index)
 
         logDeviceCapabilities(device, modeLabel, session)
         if (session.storageIds.isEmpty()) {
@@ -477,8 +387,6 @@ internal class AndroidUsbImportSessionEngine(
                 "enumerateCatalog storageIds-empty mode=$modeLabel device=${device?.deviceName ?: "unknown"}",
             )
         }
-        var successfulStorageCount = 0
-        var firstStorageFailure: Throwable? = null
         session.storageIds.forEach { storageId ->
             runCatching {
                 UsbDebugLogger.d(
@@ -491,18 +399,11 @@ internal class AndroidUsbImportSessionEngine(
                     storageId = storageId,
                     parentHandle = UsbBulkMtpProtocol.RootParentHandle,
                     generation = generation,
-                    rows = rows,
-                    previewByKey = previewByKey,
-                    cacheDir = cacheDir,
+                    index = index,
                     publisher = publisher,
-                    visitedHandles = visitedHandles,
-                    shouldContinue = shouldContinue,
+                    visitedHandles = mutableSetOf(),
                 )
-                successfulStorageCount += 1
             }.onFailure { error ->
-                if (firstStorageFailure == null) {
-                    firstStorageFailure = error
-                }
                 UsbDebugLogger.e(
                     DebugTag,
                     "enumerateCatalog storage failed storageId=$storageId generation=$generation",
@@ -510,14 +411,14 @@ internal class AndroidUsbImportSessionEngine(
                 )
             }
         }
-        requireCatalogEnumerationSucceeded(
-            storageCount = session.storageIds.size,
-            successfulStorageCount = successfulStorageCount,
-            firstFailure = firstStorageFailure,
-        )
 
-        publisher.publish(force = true)
-        if (rows.isEmpty()) {
+        // A refresh may keep the same visible keys and produce no grid scroll event.
+        for (id in visibleIds) {
+            if (!isSessionActive(generation)) break
+            index.resolve(id) { loadThumbnail(session, it) }
+        }
+        catalogIndex = index
+        if (index.size == 0) {
             UsbDebugLogger.w(
                 DebugTag,
                 "enumerateCatalog empty-result storageCount=${session.storageIds.size} device=${device?.deviceName ?: "unknown"} mode=$modeLabel",
@@ -525,9 +426,9 @@ internal class AndroidUsbImportSessionEngine(
         }
         UsbDebugLogger.d(
             DebugTag,
-            "enumerateCatalog done rows=${rows.size} previews=${previewByKey.size} storageCount=${session.storageIds.size}",
+            "enumerateCatalog done rows=${index.size} storageCount=${session.storageIds.size}",
         )
-        return buildCatalogItems(rows, previewByKey)
+        return index.snapshot()
     }
 
     private fun collectObjects(
@@ -535,24 +436,24 @@ internal class AndroidUsbImportSessionEngine(
         storageId: Int,
         parentHandle: Int,
         generation: Long,
-        rows: MutableList<CatalogRow>,
-        previewByKey: MutableMap<String, String>,
-        cacheDir: File,
+        index: CameraCatalog,
         publisher: CatalogProgressPublisher,
         visitedHandles: MutableSet<Int>,
-        shouldContinue: () -> Boolean,
     ) {
-        if (!shouldContinue()) return
+        if (!isSessionActive(generation)) return
 
         val handles = session.getObjectHandles(storageId, parentHandle)
         UsbDebugLogger.d(
             DebugTag,
             "collectObjects handles=${handles.size} storageId=$storageId (${storageId.toHexString()}) parentHandle=$parentHandle",
         )
-        // Sony allocates increasing object handles for newer captures. Read in reverse so
-        // the first incremental catalog updates contain the newest photos.
-        handles.reversedArray().forEach { handle ->
-            if (!shouldContinue()) return
+        // Sony returns a flat list for parent 0, including dated folders and their children.
+        // Newer handles usually come last. Display order still uses capture timestamps.
+        val folders = mutableListOf<Int>()
+        var includesDescendants = false
+        handles.reverse()
+        handles.forEach { handle ->
+            if (!isSessionActive(generation)) return
             if (!visitedHandles.add(handle)) return@forEach
 
             val info = session.getObjectInfo(handle)
@@ -563,29 +464,12 @@ internal class AndroidUsbImportSessionEngine(
                 )
                 return@forEach
             }
-            // Sony A7 III returns descendants even when GetObjectHandles requests the root.
-            // The parent field is metadata, not a reliable filter for this catalog walk.
-            if (!matchesExpectedParent(info.parentHandle, parentHandle)) {
-                UsbDebugLogger.d(
-                    DebugTag,
-                    "object handle=$handle storageId=$storageId requestedParent=$parentHandle actualParent=${info.parentHandle} action=accept-descendant",
-                )
-            }
-            logObjectInfo(storageId, parentHandle, handle, info)
-
+            if (parentHandle == UsbBulkMtpProtocol.RootParentHandle &&
+                info.parentHandle != 0 && info.parentHandle != UsbBulkMtpProtocol.RootParentHandle
+            ) includesDescendants = true
+            logObjectInfo(storageId, info.parentHandle, handle, info)
             if (isAssociation(info)) {
-                collectObjects(
-                    session = session,
-                    storageId = storageId,
-                    parentHandle = handle,
-                    generation = generation,
-                    rows = rows,
-                    previewByKey = previewByKey,
-                    cacheDir = cacheDir,
-                    publisher = publisher,
-                    visitedHandles = visitedHandles,
-                    shouldContinue = shouldContinue,
-                )
+                folders.add(handle)
                 return@forEach
             }
 
@@ -607,7 +491,7 @@ internal class AndroidUsbImportSessionEngine(
                 return@forEach
             }
 
-            val row = CatalogRow(
+            val row = UsbCameraCatalogItem(
                 id = "$storageId:$handle",
                 objectHandle = handle,
                 storageId = storageId,
@@ -616,95 +500,80 @@ internal class AndroidUsbImportSessionEngine(
                 sizeBytes = info.compressedSizeBytes,
                 capturedAtEpochMillis = ((info.dateCreatedEpochSeconds ?: info.dateModifiedEpochSeconds)
                     ?.times(1000L)) ?: System.currentTimeMillis(),
+                thumbnailUri = null,
+                previewSourceLabel = "待加载",
             )
-            insertRowDescending(rows, row)
-            publisher.onRowDiscovered()
-
-            val thumbnailUri = writeThumbnailFile(
-                session = session,
-                objectHandle = handle,
-                fileName = fileName,
-                fileType = fileType,
-                cacheDir = cacheDir,
-            )
-            row.thumbnailUri = thumbnailUri
-            if (fileType == StoredFileType.JPEG && thumbnailUri != null) {
-                previewByKey[row.previewKey] = thumbnailUri
+            index.add(row, info.parentHandle)
+            if (index.size <= FirstScreenPublishCount) {
+                index.resolve(row.id) { loadThumbnail(session, it) }
             }
-            publisher.onThumbnailResolved()
+            if (publisher.shouldPublish()) {
+                // Honour viewport changes even while the scanner still owns the USB session.
+                for (id in visibleIds) {
+                    if (!isSessionActive(generation)) return
+                    index.resolve(id) { loadThumbnail(session, it) }
+                }
+                publisher.publish()
+            }
+        }
+
+        // GetObjectHandles(parent=0) is already recursive on Sony. Reopening virtual
+        // associations as directories can stall the USB endpoints on the ILCE-7M3.
+        if (includesDescendants) return
+        for (folder in folders) {
+            if (!isSessionActive(generation)) return
+            collectObjects(session, storageId, folder, generation, index, publisher, visitedHandles)
         }
     }
 
-    private fun writeThumbnailFile(
-        session: CameraBrowseSession,
-        objectHandle: Int,
-        fileName: String,
-        fileType: StoredFileType,
-        cacheDir: File,
-    ): String? {
-        val result = session.getThumbnail(objectHandle) ?: return null
-        val extension = when (fileType) {
-            StoredFileType.JPEG,
-            StoredFileType.RAW,
-            -> "jpg"
-            StoredFileType.OTHER -> "bin"
+    override suspend fun loadPreviews(ids: List<String>) {
+        visibleIds = ids
+        withContext(Dispatchers.IO) {
+            for (batch in ids.chunked(4)) {
+                sessionMutex.withLock {
+                    val session = activeSession ?: return@withContext
+                    if (stopRequested || visibleIds !== ids) return@withContext
+                    var changed = false
+                    try {
+                        for (id in batch) {
+                            currentCoroutineContext().ensureActive()
+                            if (stopRequested || visibleIds !== ids) break
+                            if (catalogIndex.resolve(id) { loadThumbnail(session, it) }) changed = true
+                        }
+                    } finally {
+                        if (changed && !stopRequested) _catalog.value = catalogIndex.snapshot()
+                    }
+                }
+            }
         }
-        val safeName = fileName.substringBeforeLast('.', fileName)
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val target = File(cacheDir, "${objectHandle}_${safeName}_thumb.$extension")
-        return runCatching {
-            cacheDir.mkdirs()
-            target.writeBytes(result.bytes)
-            target.toUriString()
-        }.getOrElse { error ->
-            UsbDebugLogger.w(
-                DebugTag,
-                "thumbnail write failed handle=$objectHandle file=$fileName error=${error.message.orEmpty()}",
-            )
+    }
+
+    override suspend fun previewCacheSize(): Long = withContext(Dispatchers.IO) {
+        previewCache.sizeBytes()
+    }
+
+    override suspend fun clearPreviewCache(): Boolean = withContext(Dispatchers.IO) {
+        sessionMutex.withLock {
+            val cleared = previewCache.clear()
+            catalogIndex.clearPreviews()
+            if (_catalog.value.isNotEmpty()) _catalog.value = catalogIndex.snapshot()
+            cleared
+        }
+    }
+
+    private fun loadThumbnail(session: CameraBrowseSession, item: UsbCameraCatalogItem): String? {
+        if (stopRequested) return null
+        val camera = session.deviceDescriptor.run { "$manufacturer:$model:$serialNumber" }
+        return try {
+            previewCache.getOrLoad(camera, item.storageId, item.fileName, orientation = {
+                if (stopRequested) null else session.getOrientation(item.objectHandle)
+            }) {
+                session.getThumbnail(item.objectHandle)?.bytes
+            }?.toUriString()
+        } catch (error: java.io.IOException) {
+            UsbDebugLogger.w(DebugTag, "缩略图缓存写入失败 handle=${item.objectHandle} error=${error.message}")
             null
         }
-    }
-
-    private fun buildCatalogItems(
-        rows: List<CatalogRow>,
-        previewByKey: Map<String, String>,
-    ): List<UsbCameraCatalogItem> {
-        return rows.map { row ->
-            val previewUri = if (row.fileType == StoredFileType.RAW) {
-                previewByKey[row.previewKey] ?: row.thumbnailUri
-            } else {
-                row.thumbnailUri
-            }
-            UsbCameraCatalogItem(
-                id = row.id,
-                objectHandle = row.objectHandle,
-                storageId = row.storageId,
-                fileName = row.fileName,
-                fileType = row.fileType,
-                sizeBytes = row.sizeBytes,
-                capturedAtEpochMillis = row.capturedAtEpochMillis,
-                thumbnailUri = previewUri,
-                previewSourceLabel = when {
-                    row.fileType == StoredFileType.RAW && previewUri == row.thumbnailUri && previewUri != null ->
-                        "RAW 内嵌预览"
-                    row.fileType == StoredFileType.RAW && previewUri != null ->
-                        "配套 JPEG 预览"
-                    previewUri != null -> "JPEG 缩略图"
-                    else -> "无预览"
-                },
-            )
-        }
-    }
-
-    private fun insertRowDescending(
-        rows: MutableList<CatalogRow>,
-        row: CatalogRow,
-    ) {
-        rows += row
-        rows.sortWith(
-            compareByDescending<CatalogRow> { it.capturedAtEpochMillis }
-                .thenByDescending { it.objectHandle },
-        )
     }
 
     private fun detectFileType(info: CameraObjectDescriptor): StoredFileType? {
@@ -752,7 +621,7 @@ internal class AndroidUsbImportSessionEngine(
         )
         UsbDebugLogger.d(
             DebugTag,
-            "device capabilities manufacturer=${info.manufacturer} model=${info.model} version=${info.version} serial=${info.serialNumber} operations=${info.operationsSupported.size} events=${info.eventsSupported.size}",
+            "device capabilities manufacturer=${info.manufacturer} model=${info.model} version=${info.version} operations=${info.operationsSupported.joinToString { it.toString(16) }} events=${info.eventsSupported.size}",
         )
     }
 
@@ -771,38 +640,8 @@ internal class AndroidUsbImportSessionEngine(
         return info.formatCode == UsbBulkMtpProtocol.ObjectFormatAssociation
     }
 
-    private fun matchesExpectedParent(
-        objectParentHandle: Int,
-        requestedParentHandle: Int,
-    ): Boolean {
-        return if (requestedParentHandle == UsbBulkMtpProtocol.RootParentHandle) {
-            objectParentHandle == 0 || objectParentHandle == UsbBulkMtpProtocol.RootParentHandle
-        } else {
-            objectParentHandle == requestedParentHandle
-        }
-    }
-
     private fun selectCameraDevice(): UsbDevice? {
         return usbManager.selectRawBridgeCameraDevice(requirePermission = true)
-    }
-
-    private fun ensureSessionCacheDirectory(): File {
-        val existing = sessionCacheDir
-        if (existing != null && existing.exists()) {
-            return File(existing, "thumbnails").apply { mkdirs() }
-        }
-
-        val sessionId = System.currentTimeMillis().toString()
-        val root = File(appContext.cacheDir, "rawbridge/session-$sessionId")
-        val thumbnails = File(root, "thumbnails")
-        thumbnails.mkdirs()
-        sessionCacheDir = root
-        return thumbnails
-    }
-
-    private fun clearSessionCache() {
-        sessionCacheDir?.deleteRecursively()
-        sessionCacheDir = null
     }
 
     private fun closeActiveSession() {
@@ -815,7 +654,6 @@ internal class AndroidUsbImportSessionEngine(
         sessionGeneration += 1L
         stopRequested = false
         activeRequest = request
-        _catalog.value = emptyList()
         return sessionGeneration
     }
 
@@ -842,99 +680,30 @@ internal class AndroidUsbImportSessionEngine(
             activeRequest != null
     }
 
-    private fun isCatalogScanActive(
-        generation: Long,
-        scanToken: Long,
-    ): Boolean {
-        return isSessionActive(generation) && scanToken == catalogScanToken
-    }
-
     private inner class CatalogProgressPublisher(
         private val generation: Long,
         private val enabled: Boolean,
-        private val rows: List<CatalogRow>,
-        private val previewByKey: Map<String, String>,
+        private val index: CameraCatalog,
     ) {
-        private var lastPublishedAtMillis: Long = 0L
-        private var lastPublishedCount: Int = 0
-        private var pendingThumbnailUpdates: Int = 0
+        private var lastPublished = 0L
 
-        fun onRowDiscovered() {
-            maybePublish(force = rows.size <= FirstScreenPublishCount)
-        }
+        fun shouldPublish(): Boolean = enabled && isSessionActive(generation) &&
+            (index.size <= FirstScreenPublishCount ||
+                System.nanoTime() - lastPublished >= 250_000_000L)
 
-        fun onThumbnailResolved() {
-            pendingThumbnailUpdates += 1
-            maybePublish(force = rows.size <= FirstScreenPublishCount)
-        }
-
-        fun publish(force: Boolean = false) {
-            if (!enabled && !force) return
+        fun publish() {
             if (!isSessionActive(generation)) return
-            _catalog.value = buildCatalogItems(rows, previewByKey)
-            lastPublishedAtMillis = System.currentTimeMillis()
-            lastPublishedCount = rows.size
-            pendingThumbnailUpdates = 0
+            _catalog.value = index.snapshot()
+            lastPublished = System.nanoTime()
         }
-
-        private fun maybePublish(force: Boolean = false) {
-            if (!enabled) return
-            val now = System.currentTimeMillis()
-            val discoveredSinceLastPublish = rows.size - lastPublishedCount
-            val shouldPublish = force ||
-                discoveredSinceLastPublish >= IncrementalPublishBatchSize ||
-                (pendingThumbnailUpdates >= ThumbnailPublishBatchSize &&
-                    now - lastPublishedAtMillis >= IncrementalPublishIntervalMillis) ||
-                ((discoveredSinceLastPublish > 0 || pendingThumbnailUpdates > 0) &&
-                    now - lastPublishedAtMillis >= IncrementalPublishIntervalMillis)
-            if (shouldPublish) {
-                publish(force = true)
-            }
-        }
-    }
-
-    private data class CatalogRow(
-        val id: String,
-        val objectHandle: Int,
-        val storageId: Int,
-        val fileName: String,
-        val fileType: StoredFileType,
-        val sizeBytes: Long,
-        val capturedAtEpochMillis: Long,
-        var thumbnailUri: String? = null,
-    ) {
-        val previewKey: String
-            get() = fileName.substringBeforeLast('.', fileName).lowercase()
     }
 
     private companion object {
         const val DebugTag = "RawBridgeUsbDebug"
-        const val EventQueueCapacity = 32
         const val FirstScreenPublishCount = 8
-        const val IncrementalPublishBatchSize = 12
-        const val ThumbnailPublishBatchSize = 4
-        const val IncrementalPublishIntervalMillis = 160L
     }
 }
 
 private fun Int.toHexString(): String = "0x${toString(16).uppercase()}"
 
 private fun Int.toFormatLabel(): String = "$this (${toHexString()})"
-
-internal fun requireCatalogEnumerationSucceeded(
-    storageCount: Int,
-    successfulStorageCount: Int,
-    firstFailure: Throwable?,
-) {
-    if (storageCount > 0 && successfulStorageCount == 0 && firstFailure != null) {
-        throw IllegalStateException("无法读取相机存储目录。", firstFailure)
-    }
-}
-
-internal fun requireImportRetryAllowed(isSessionActive: Boolean) {
-    check(isSessionActive) { "USB 导入会话已停止，不能重试。" }
-}
-
-internal fun rethrowImportCancellation(error: Throwable) {
-    if (error is CancellationException) throw error
-}

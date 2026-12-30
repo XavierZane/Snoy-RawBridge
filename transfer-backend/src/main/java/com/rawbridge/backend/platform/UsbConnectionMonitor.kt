@@ -1,7 +1,8 @@
 package com.rawbridge.backend.platform
 
-import com.rawbridge.backend.config.UsbModePreference
 import kotlinx.coroutines.flow.StateFlow
+
+const val MTP_MODE = "MTP"
 
 data class UsbConnectionSnapshot(
     val isConnected: Boolean,
@@ -14,7 +15,7 @@ data class UsbConnectionSnapshot(
     val unavailableReason: String? = null,
 ) {
     val isReadyToBrowse: Boolean
-        get() = isConnected && hasPermission && isBrowsable && protocolReady
+        get() = isConnected && hasPermission && isBrowsable && protocolReady && usbModeLabel == MTP_MODE
 }
 
 interface UsbConnectionMonitor {
@@ -22,7 +23,5 @@ interface UsbConnectionMonitor {
 
     fun current(): UsbConnectionSnapshot
 
-    fun refresh(
-        preferredMode: UsbModePreference = UsbModePreference.MTP,
-    ): UsbConnectionSnapshot
+    fun refresh(): UsbConnectionSnapshot
 }

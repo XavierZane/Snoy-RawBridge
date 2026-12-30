@@ -2,7 +2,6 @@ package com.rawbridge.backend.platform.usb
 
 import com.rawbridge.backend.config.ReceiverSettings
 import com.rawbridge.backend.storage.StoredFileType
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 data class UsbImportSessionStartRequest(
@@ -67,14 +66,22 @@ sealed interface UsbImportSessionState {
 
 interface UsbImportSessionEngine {
     val state: StateFlow<UsbImportSessionState>
-    val events: Flow<UsbImportSessionEvent>
     val catalog: StateFlow<List<UsbCameraCatalogItem>>
 
     suspend fun start(request: UsbImportSessionStartRequest)
 
     suspend fun refreshCatalog()
 
-    suspend fun importSelected(captureIds: List<String>)
+    suspend fun loadPreviews(ids: List<String>)
+
+    suspend fun previewCacheSize(): Long
+
+    suspend fun clearPreviewCache(): Boolean
+
+    suspend fun importSelected(
+        captureIds: List<String>,
+        onEvent: suspend (UsbImportSessionEvent, checkActive: () -> Unit) -> Unit,
+    )
 
     suspend fun stop()
 }

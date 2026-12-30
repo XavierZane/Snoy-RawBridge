@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible problem in Snoy-RawBridge
+description: Report a reproducible problem in Sony RAWBridge
 title: "[Bug] "
 labels:
   - bug
@@ -8,7 +8,7 @@ body:
     attributes:
       value: |
         Thanks for reporting a bug.
-        Please fill in as much detail as possible, especially camera model, Android phone model, USB mode, and repro steps.
+        Include your camera model, Android phone model, and the steps that triggered the issue.
 
   - type: input
     id: summary
@@ -23,7 +23,7 @@ body:
     id: camera_model
     attributes:
       label: Camera model
-      description: Example: Sony A7M3
+      description: Enter the model printed on the camera body.
       placeholder: Sony A7M3
     validations:
       required: true
@@ -32,7 +32,7 @@ body:
     id: phone_model
     attributes:
       label: Phone model
-      description: Example: Xiaomi 14 / Pixel 8 / Galaxy S24
+      description: Include the manufacturer and model.
       placeholder: Pixel 8
     validations:
       required: true
@@ -46,13 +46,13 @@ body:
       required: true
 
   - type: dropdown
-    id: usb_mode
+    id: mtp_status
     attributes:
-      label: USB mode
+      label: Is the camera set to MTP?
       options:
-        - MTP
-        - PTP
-        - Unknown
+        - "Yes"
+        - "No"
+        - "Unknown"
     validations:
       required: true
 

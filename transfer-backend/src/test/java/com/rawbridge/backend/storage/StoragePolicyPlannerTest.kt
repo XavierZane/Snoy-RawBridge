@@ -47,38 +47,10 @@ class StoragePolicyPlannerTest {
     }
 
     @Test
-    fun `media files in image public roots use the image collection`() {
-        assertEquals(
-            StorageMediaCollection.Images,
-            StoragePolicyPlanner.mediaStoreCollectionKind(
-                fileType = StoredFileType.JPEG,
-                relativePath = "Pictures/RAWBridge/",
-            ),
-        )
-        assertEquals(
-            StorageMediaCollection.Images,
-            StoragePolicyPlanner.mediaStoreCollectionKind(
-                fileType = StoredFileType.JPEG,
-                relativePath = "DCIM/RAWBridge/",
-            ),
-        )
-        assertEquals(
-            StorageMediaCollection.Files,
-            StoragePolicyPlanner.mediaStoreCollectionKind(
-                fileType = StoredFileType.JPEG,
-                relativePath = "Download/RAWBridge/",
-            ),
-        )
-    }
-
-    @Test
-    fun `raw uses the image collection in Pictures`() {
-        assertEquals(
-            StorageMediaCollection.Images,
-            StoragePolicyPlanner.mediaStoreCollectionKind(
-                fileType = StoredFileType.RAW,
-                relativePath = "Pictures/RAWBridge/",
-            ),
-        )
+    fun rawUnderPicturesUsesImageCollection() {
+        assertTrue(StoragePolicyPlanner.useImageCollection("Pictures/RAWBridge/2026-12-31/RAW/", StoredFileType.RAW))
+        assertTrue(StoragePolicyPlanner.useImageCollection("DCIM/Camera/", StoredFileType.JPEG))
+        assertTrue(!StoragePolicyPlanner.useImageCollection("Download/RAW/", StoredFileType.RAW))
+        assertTrue(!StoragePolicyPlanner.useImageCollection("Documents/RAW/", StoredFileType.RAW))
     }
 }
