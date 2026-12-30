@@ -8,6 +8,8 @@ Sony RAWBridge 让你在 Android 手机上浏览索尼相机里的照片，选�
 
 **[下载 1.1.0 正式版 APK](https://github.com/XavierZane/Snoy-RawBridge/releases/download/v1.1.0/Sony-RAWBridge-1.1.0.apk)** · [使用文档](使用文档.md) · [更新说明](RELEASE_NOTES_v1.1.0.md) · [反馈问题](https://github.com/XavierZane/Snoy-RawBridge/issues)
 
+需要排查相机连接或导入问题时，可下载 [1.1.0 Debug APK](https://github.com/XavierZane/Snoy-RawBridge/releases/download/v1.1.0/Sony-RAWBridge-1.1.0-debug.apk)。调试版可与正式版共存，分享 USB 日志前请检查文件名和路径等个人信息。
+
 ## 快速开始
 
 1. 准备支持 USB Host / OTG 的 Android 8.0 及以上手机和一根可传数据的 USB 线。
@@ -42,7 +44,7 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 - Debug 包名为 `com.rawbridge.app.debug`，正式包名为 `com.rawbridge.app`。更新同一包名需要相同签名。
 - 运行 `.\gradlew.bat :app:connectedDebugAndroidTest` 在已解锁的测试设备上执行界面测试。
-- 运行 `.\gradlew.bat :app:assembleRelease :app:bundleRelease` 构建 APK 和 AAB。正式签名需要本地 `keystore.properties` 和对应密钥库。未配置时只生成未签名的发布包。
+- 发布时运行 `.\gradlew.bat "-PsignPublishedDebug=true" :app:assembleRelease :app:assembleDebug` 构建正式版和 Debug 两个 APK。该命令需要本地 `keystore.properties` 和对应密钥库，以便用户覆盖升级两个公开版本。日常开发省略该参数，使用默认调试签名。
 
 ## 代码结构
 

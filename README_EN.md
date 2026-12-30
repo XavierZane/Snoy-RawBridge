@@ -8,6 +8,8 @@ Sony RAWBridge lets you browse photos on a Sony camera and import selected RAW a
 
 **[Download the 1.1.0 APK](https://github.com/XavierZane/Snoy-RawBridge/releases/download/v1.1.0/Sony-RAWBridge-1.1.0.apk)** · [User guide in Chinese](使用文档.md) · [Release notes in Chinese](RELEASE_NOTES_v1.1.0.md) · [Report a problem](https://github.com/XavierZane/Snoy-RawBridge/issues)
 
+For help troubleshooting camera connections or imports, download the [1.1.0 Debug APK](https://github.com/XavierZane/Snoy-RawBridge/releases/download/v1.1.0/Sony-RAWBridge-1.1.0-debug.apk). It can run alongside the release app. Check USB logs for personal information such as filenames and paths before sharing them.
+
 ## Getting started
 
 1. Use an Android 8.0 or newer phone with USB Host / OTG and a data-capable USB cable.
@@ -42,7 +44,7 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 - Debug builds use `com.rawbridge.app.debug` and release builds use `com.rawbridge.app`. In-place updates require matching signatures.
 - Run `.\gradlew.bat :app:connectedDebugAndroidTest` with an unlocked test device for UI tests.
-- Run `.\gradlew.bat :app:assembleRelease :app:bundleRelease` for APK and AAB builds. Configure local `keystore.properties` and the matching keystore to sign both artifacts. Without this configuration, release builds are unsigned.
+- For distribution, run `.\gradlew.bat "-PsignPublishedDebug=true" :app:assembleRelease :app:assembleDebug` to build both APKs. This requires local `keystore.properties` and the matching keystore so users can update both published apps in place. Omit the flag during development to use the default debug key.
 
 ## Project layout
 

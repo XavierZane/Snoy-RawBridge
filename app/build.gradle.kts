@@ -41,6 +41,12 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+            // Only distributed Debug builds need to update the previous public APK.
+            if (providers.gradleProperty("signPublishedDebug").orNull == "true") {
+                signingConfig = requireNotNull(signingConfigs.findByName("release")) {
+                    "Configure keystore.properties before signing a published Debug APK."
+                }
+            }
         }
         release {
             isMinifyEnabled = false
