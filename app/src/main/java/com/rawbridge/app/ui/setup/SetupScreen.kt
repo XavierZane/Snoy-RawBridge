@@ -35,6 +35,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -43,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun SetupScreen(
@@ -63,6 +65,7 @@ internal fun SetupScreen(
     onBackHome: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val connectedDevice = uiState.config.connectedDeviceName ?: "\u672a\u68c0\u6d4b\u5230\u8bbe\u5907"
     val showUsbDebugEntry = context.isDebuggableApp()
 
@@ -121,10 +124,16 @@ internal fun SetupScreen(
                     icon = Icons.Outlined.CheckCircleOutline,
                 )
                 ValueRow(
-                    label = "\u5bfc\u5165\u76ee\u5f55",
-                    value = uiState.config.destinationSummary,
+                    label = "\u5bfc\u51fa\u76ee\u5f55",
+                    value = uiState.exportRoot,
                     icon = Icons.Outlined.FolderOpen,
                 )
+                OutlinedButton(
+                    onClick = { scope.launch { openExportFolder(context, uiState.exportRoot) } },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("打开文件夹")
+                }
             }
         }
 
@@ -175,7 +184,7 @@ internal fun SetupScreen(
                             style = MaterialTheme.typography.titleSmall,
                         )
                         Text(
-                            text = if (uiState.clearingPreviewCache) "等待相机读写完成后清除" else "保留原片和导入记录",
+                            text = if (uiState.clearingPreviewCache) "等待相机读写完成后清除" else "保留原片和导出记录",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

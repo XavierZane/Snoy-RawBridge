@@ -70,6 +70,7 @@ object StoragePolicyPlanner {
         val lowered = normalized.lowercase()
         if (
             ':' in normalized ||
+            normalized.split('/').any { it == "." || it == ".." } ||
             normalized.startsWith("/") ||
             lowered.startsWith("storage/") ||
             lowered.startsWith("sdcard/") ||

@@ -40,6 +40,8 @@ internal fun HomeTransferDock(
     onRunTransfer: () -> Unit,
     onStopTransfer: () -> Unit,
 ) {
+    if (!uiState.isMultiSelectMode && uiState.activeTransfer == null) return
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -117,9 +119,9 @@ private fun SelectionTransferDock(
                 }
                 Text(
                     text = if (uiState.hasSelectedCaptures) {
-                        "\u9884\u8ba1\u5bfc\u5165 ${uiState.selectedPayloadLabel}"
+                        "\u9884\u8ba1\u5bfc\u51fa ${uiState.selectedPayloadLabel}"
                     } else if (uiState.isConfigured) {
-                        "\u9009\u62e9\u56fe\u7247\u540e\u53ef\u5f00\u59cb\u5bfc\u5165"
+                        "\u9009\u62e9\u56fe\u7247\u540e\u53ef\u5f00\u59cb\u5bfc\u51fa"
                     } else {
                         "\u8bf7\u5148\u5b8c\u6210\u6709\u7ebf\u914d\u7f6e"
                     },
@@ -148,7 +150,7 @@ private fun SelectionTransferDock(
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(vertical = 11.dp),
         ) {
-            Text("\u5bfc\u5165\u6240\u9009")
+            Text("\u5bfc\u51fa\u6240\u9009")
         }
     }
 }
@@ -172,7 +174,7 @@ private fun ActiveTransferDock(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = "\u6b63\u5728\u5bfc\u5165 ${transfer.receivedCount}/${transfer.targetCount}",
+                    text = "\u6b63\u5728\u5bfc\u51fa ${transfer.receivedCount}/${transfer.targetCount}",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -216,7 +218,7 @@ private fun ActiveTransferDock(
         ) {
             Icon(Icons.Outlined.Stop, contentDescription = null)
             Spacer(modifier = Modifier.width(8.dp))
-            Text("\u505c\u6b62\u5bfc\u5165")
+            Text("\u505c\u6b62\u5bfc\u51fa")
         }
     }
 }

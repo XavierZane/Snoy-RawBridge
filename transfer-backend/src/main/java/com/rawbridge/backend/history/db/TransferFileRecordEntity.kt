@@ -42,4 +42,6 @@ data class TransferFileRecordEntity(
     val errorMessage: String?,
     @ColumnInfo(name = "received_at_epoch_millis")
     val receivedAtEpochMillis: Long,
+    @ColumnInfo(name = "export_action", defaultValue = "'Export'")
+    val action: String = "Export",
 )

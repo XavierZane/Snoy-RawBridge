@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.annotation.RequiresApi
+import androidx.core.content.FileProvider
 import com.rawbridge.backend.debug.UsbDebugLogger
 import java.io.File
 import java.io.IOException
@@ -164,7 +165,9 @@ internal class MediaStoreIncomingFileStore(
         return SavedIncomingFile(
             displayName = displayName,
             relativePath = targetDirectory.absolutePath,
-            contentUri = Uri.fromFile(targetFile).toString(),
+            contentUri = FileProvider.getUriForFile(
+                appContext, "${appContext.packageName}.originals", targetFile,
+            ).toString(),
             sizeBytes = byteCount,
             fileType = fileType,
         )

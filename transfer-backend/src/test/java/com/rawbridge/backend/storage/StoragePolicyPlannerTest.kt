@@ -8,6 +8,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StoragePolicyPlannerTest {
+    @Test fun exportRootCannotEscapeItsDirectory() {
+        assertEquals("Pictures/RAWBridge", StoragePolicyPlanner.normalizeSaveRoot("Pictures/../Android/data"))
+        assertEquals("Pictures/RAWBridge", StoragePolicyPlanner.normalizeSaveRoot("../../private"))
+        assertEquals("DCIM/My Photos", StoragePolicyPlanner.normalizeSaveRoot("DCIM//My Photos/"))
+    }
+
     @Test
     fun `detectFileType identifies sony raw and jpeg`() {
         assertEquals(StoredFileType.RAW, StoragePolicyPlanner.detectFileType("A7M3_0001.ARW"))

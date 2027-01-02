@@ -15,7 +15,7 @@ body:
     attributes:
       label: Summary
       description: A short description of the bug
-      placeholder: Import stops after selecting RAW files
+      placeholder: Export stops after selecting RAW files
     validations:
       required: true
 
@@ -65,7 +65,7 @@ body:
         1. Connect camera with USB
         2. Open app
         3. Enter multi-select mode
-        4. Tap import
+        4. Tap export
         5. Observe failure
     validations:
       required: true
@@ -74,7 +74,7 @@ body:
     id: expected
     attributes:
       label: Expected behavior
-      placeholder: Selected RAW files should start importing
+      placeholder: Selected RAW files should start exporting
     validations:
       required: true
 
@@ -82,7 +82,7 @@ body:
     id: actual
     attributes:
       label: Actual behavior
-      placeholder: App shows ready state but import never begins
+      placeholder: App shows ready state but export never begins
     validations:
       required: true
 

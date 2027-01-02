@@ -108,7 +108,7 @@ internal class AndroidUsbImportSessionEngine(
             val context = currentCoroutineContext()
             val checkActive = {
                 context.ensureActive()
-                if (stopRequested) throw CancellationException("已停止导入")
+                if (stopRequested) throw CancellationException("已停止导出")
             }
             if (targets.isEmpty()) {
                 UsbDebugLogger.w(DebugTag, "import skipped reason=no-targets selected=${captureIds.size}")

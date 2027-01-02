@@ -43,6 +43,7 @@ internal class RoomTransferHistoryRepository(
                     savedPath = entity.savedPath,
                     errorMessage = entity.errorMessage,
                     receivedAtEpochMillis = entity.receivedAtEpochMillis,
+                    action = ExportAction.valueOf(entity.action),
                 )
             }
         }
@@ -102,8 +103,13 @@ internal class RoomTransferHistoryRepository(
                 savedPath = record.savedPath,
                 errorMessage = record.errorMessage,
                 receivedAtEpochMillis = record.receivedAtEpochMillis,
+                action = record.action.name,
             ),
         )
+    }
+
+    override suspend fun markShareRequested(sessionId: String) {
+        historyDao.markShareRequested(sessionId)
     }
 
     override suspend fun clearAll() {

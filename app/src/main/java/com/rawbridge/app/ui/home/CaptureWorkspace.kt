@@ -67,7 +67,7 @@ private fun HomeStatusCard(
                 ) {
                     Text(
                         text = when {
-                            uiState.activeTransfer != null -> "\u5bfc\u5165\u8fdb\u884c\u4e2d"
+                            uiState.activeTransfer != null -> "\u5bfc\u51fa\u8fdb\u884c\u4e2d"
                             uiState.serviceState == ReceiverServiceState.Ready -> "\u5df2\u8fde\u63a5\u76f8\u673a"
                             uiState.isConfigured -> "\u7b49\u5f85\u8fde\u63a5\u76f8\u673a"
                             else -> "\u5c1a\u672a\u5b8c\u6210\u914d\u7f6e"
@@ -77,8 +77,8 @@ private fun HomeStatusCard(
                     )
                     Text(
                         text = when {
-                            uiState.activeTransfer != null -> "\u5f53\u524d\u6b63\u5728\u4ece\u76f8\u673a\u5bfc\u5165\u539f\u56fe\uff0c\u53ef\u5728\u5e95\u90e8\u67e5\u770b\u8fdb\u5ea6\u3002"
-                            uiState.serviceState == ReceiverServiceState.Ready -> "\u5df2\u8fde\u63a5\uff0c\u53ef\u6d4f\u89c8\u76f8\u673a\u4e2d\u7684 RAW / JPEG \u7f29\u7565\u56fe\u5e76\u6309\u9700\u5bfc\u5165\u3002"
+                            uiState.activeTransfer != null -> "\u5f53\u524d\u6b63\u5728\u4ece\u76f8\u673a\u5bfc\u51fa\u539f\u56fe\uff0c\u53ef\u5728\u5e95\u90e8\u67e5\u770b\u8fdb\u5ea6\u3002"
+                            uiState.serviceState == ReceiverServiceState.Ready -> "\u5df2\u8fde\u63a5\uff0c\u53ef\u6d4f\u89c8\u76f8\u673a\u4e2d\u7684 RAW / JPEG \u7f29\u7565\u56fe\u5e76\u6309\u9700\u5bfc\u51fa\u3002"
                             uiState.isConfigured -> "\u914d\u7f6e\u5df2\u4fdd\u5b58\uff0c\u8fde\u63a5\u76f8\u673a\u540e\u4f1a\u81ea\u52a8\u8fdb\u5165\u53ef\u6d4f\u89c8\u72b6\u6001\u3002"
                             else -> "\u524d\u5f80 USB \u914d\u7f6e\u9875\u5b8c\u6210\u9996\u6b21\u8fde\u63a5\u8bbe\u7f6e\u3002"
                         },
@@ -196,7 +196,7 @@ private fun CaptureWorkspaceCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "RAW \u4e0e JPEG \u4ee5\u7f29\u7565\u56fe\u5f62\u5f0f\u6d4f\u89c8\uff0c\u539f\u6587\u4ef6\u4ec5\u5728\u5bfc\u5165\u65f6\u62c9\u53d6\u3002",
+                        text = "RAW \u4e0e JPEG \u4ee5\u7f29\u7565\u56fe\u5f62\u5f0f\u6d4f\u89c8\uff0c\u539f\u6587\u4ef6\u4ec5\u5728\u5bfc\u51fa\u65f6\u62c9\u53d6\u3002",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -524,7 +524,7 @@ private fun SelectionSummaryBlock(
 
         if (uiState.selectedCaptures.isEmpty()) {
             Text(
-                text = "\u9009\u4e2d\u9700\u8981\u5bfc\u5165\u7684 RAW \u6216 JPEG\uff0c\u4e0b\u65b9\u4f1a\u6309\u5b9e\u9645\u9009\u4e2d\u5217\u51fa\u3002",
+                text = "\u9009\u4e2d\u9700\u8981\u5bfc\u51fa\u7684 RAW \u6216 JPEG\uff0c\u4e0b\u65b9\u4f1a\u6309\u5b9e\u9645\u9009\u4e2d\u5217\u51fa\u3002",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -554,7 +554,7 @@ private fun SelectionSummaryBlock(
                 enabled = !transferLocked && uiState.selectedCaptureCount > 0,
                 modifier = Modifier.weight(1f),
             ) {
-                Text(if (uiState.isConfigured) "\u5f00\u59cb\u5bfc\u5165" else "\u5148\u53bb\u914d\u7f6e")
+                Text(if (uiState.isConfigured) "\u5f00\u59cb\u5bfc\u51fa" else "\u5148\u53bb\u914d\u7f6e")
             }
             OutlinedButton(
                 onClick = onClearSelection,
@@ -575,10 +575,10 @@ private fun SelectionSummaryBlock(
 
         Text(
             text = when {
-                transferLocked -> "\u5bfc\u5165\u8fdb\u884c\u4e2d\uff0c\u6682\u65f6\u65e0\u6cd5\u66f4\u6539\u9009\u62e9\u3002"
-                !uiState.isConfigured -> "\u8bf7\u5148\u5b8c\u6210 USB \u914d\u7f6e\uff0c\u7136\u540e\u518d\u5f00\u59cb\u5bfc\u5165\u3002"
+                transferLocked -> "\u5bfc\u51fa\u8fdb\u884c\u4e2d\uff0c\u6682\u65f6\u65e0\u6cd5\u66f4\u6539\u9009\u62e9\u3002"
+                !uiState.isConfigured -> "\u8bf7\u5148\u5b8c\u6210 USB \u914d\u7f6e\uff0c\u7136\u540e\u518d\u5f00\u59cb\u5bfc\u51fa\u3002"
                 uiState.serviceState == ReceiverServiceState.Stopped -> "\u8bf7\u5148\u8fde\u63a5\u76f8\u673a\u5e76\u8fdb\u5165\u53ef\u6d4f\u89c8\u72b6\u6001\u3002"
-                else -> "\u53ef\u76f4\u63a5\u4ece\u5df2\u9009\u5217\u8868\u53d1\u8d77\u539f\u56fe\u5bfc\u5165\u3002"
+                else -> "\u53ef\u76f4\u63a5\u4ece\u5df2\u9009\u5217\u8868\u53d1\u8d77\u539f\u56fe\u5bfc\u51fa\u3002"
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

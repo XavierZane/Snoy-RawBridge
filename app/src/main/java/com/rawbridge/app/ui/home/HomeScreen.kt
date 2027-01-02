@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rawbridge.backend.history.ExportAction
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 
@@ -66,6 +67,9 @@ import kotlinx.coroutines.flow.collectLatest
 internal fun HomeScreen(
     uiState: RawBridgeUiState,
     onRunTransfer: () -> Unit,
+    onExportPhoto: (String, ExportAction) -> Unit,
+    onShareHandled: () -> Unit,
+    onClearExport: (String?) -> Unit,
     onVisibleCaptures: suspend (List<String>) -> Unit,
     onStopTransfer: () -> Unit,
     onColumnsChanged: (GalleryColumns) -> Unit,
@@ -114,16 +118,39 @@ internal fun HomeScreen(
             )
         } else {
             var previewId by rememberSaveable { mutableStateOf<String?>(null) }
+            val photos = uiState.filteredCaptureLibrary
             previewId?.let { id ->
-                val capture = uiState.filteredCaptureLibrary.firstOrNull { it.id == id }
-                if (capture != null) {
-                    PhotoPreviewDialog(capture, onClose = { previewId = null })
+                val index = photos.indexOfFirst { it.id == id }
+                if (index >= 0) {
+                    PhotoPreviewDialog(
+                        photos = photos,
+                        initialPage = index,
+                        exports = uiState.photoExports,
+                        onPageChanged = { current ->
+                            previewId = current
+                            onFocusedCaptureChanged(current)
+                        },
+                        onExport = onExportPhoto,
+                        onShareHandled = onShareHandled,
+                        onClearExport = onClearExport,
+                        onClose = {
+                            onClearExport(null)
+                            previewId = null
+                        },
+                    )
+                    val nearby = listOfNotNull(id, photos.getOrNull(index + 1)?.id, photos.getOrNull(index - 1)?.id)
+                    LaunchedEffect(nearby, uiState.clearingPreviewCache) {
+                        if (!uiState.clearingPreviewCache) onVisibleCaptures(nearby)
+                    }
                 } else {
-                    LaunchedEffect(id) { previewId = null }
+                    LaunchedEffect(id) {
+                        onClearExport(null)
+                        previewId = null
+                    }
                 }
             }
-            LaunchedEffect(grid, uiState.captureFilter, uiState.clearingPreviewCache) {
-                if (uiState.clearingPreviewCache) return@LaunchedEffect
+            LaunchedEffect(grid, uiState.captureFilter, uiState.clearingPreviewCache, previewId != null) {
+                if (uiState.clearingPreviewCache || previewId != null) return@LaunchedEffect
                 snapshotFlow {
                     grid.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }
                 }.collectLatest { ids ->

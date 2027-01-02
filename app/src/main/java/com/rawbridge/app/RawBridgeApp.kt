@@ -105,6 +105,9 @@ fun RawBridgeApp(
                     RawBridgeScreen.Home -> HomeScreen(
                         uiState = uiState,
                         onRunTransfer = viewModel::runImportSelected,
+                        onExportPhoto = viewModel::exportPhoto,
+                        onShareHandled = viewModel::shareHandled,
+                        onClearExport = viewModel::clearPhotoExport,
                         onVisibleCaptures = viewModel::loadPreviews,
                         onColumnsChanged = viewModel::setGalleryColumns,
                         onStopTransfer = viewModel::stopReceiver,

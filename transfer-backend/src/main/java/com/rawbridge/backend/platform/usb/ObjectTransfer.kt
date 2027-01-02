@@ -58,7 +58,7 @@ internal inline fun importBatch(
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 checkActive()
-                UsbImportSessionEvent.FileImportFailed(item.id, item.fileName, error.message ?: "导入失败")
+                UsbImportSessionEvent.FileImportFailed(item.id, item.fileName, error.message ?: "导出失败")
             }
             checkActive()
             deliver(event)

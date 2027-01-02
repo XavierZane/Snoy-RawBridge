@@ -1,6 +1,7 @@
 package com.rawbridge.backend.runtime
 
 import com.rawbridge.backend.config.ReceiverSettings
+import com.rawbridge.backend.history.ExportAction
 import com.rawbridge.backend.history.SessionLifecycleStatus
 import com.rawbridge.backend.history.TransferFileRecord
 import com.rawbridge.backend.history.TransferRecordStatus
@@ -14,6 +15,7 @@ import java.util.UUID
 internal class TransferSessionTracker(
     val settings: ReceiverSettings,
     startedAtEpochMillis: Long = System.currentTimeMillis(),
+    private val action: ExportAction = ExportAction.Export,
 ) {
     val sessionId: String = "session-${UUID.randomUUID()}"
     val startedAtEpochMillis: Long = startedAtEpochMillis
@@ -23,12 +25,15 @@ internal class TransferSessionTracker(
     private var expectedTotalCount: Int = 0
     private var totalBytes: Long = 0L
     private var lastErrorMessage: String? = null
+    var lastSavedUri: String? = null
+        private set
 
     fun startBatch(targetCount: Int) {
         expectedTotalCount = targetCount.coerceAtLeast(0)
     }
 
     fun recordSuccess(originalFileName: String, savedFile: SavedIncomingFile): TransferFileRecord {
+        lastSavedUri = savedFile.contentUri
         successCount += 1
         totalBytes += savedFile.sizeBytes
         return TransferFileRecord(
@@ -38,6 +43,7 @@ internal class TransferSessionTracker(
             savedFileName = savedFile.displayName,
             fileType = savedFile.fileType,
             status = TransferRecordStatus.Success,
+            action = action,
             sizeBytes = savedFile.sizeBytes,
             savedPath = savedFile.displayPath(),
             receivedAtEpochMillis = System.currentTimeMillis(),
@@ -54,6 +60,7 @@ internal class TransferSessionTracker(
             savedFileName = event.fileName ?: "unknown",
             fileType = detectFileType(event.fileName),
             status = TransferRecordStatus.Failed,
+            action = action,
             sizeBytes = 0L,
             savedPath = null,
             errorMessage = event.reason,

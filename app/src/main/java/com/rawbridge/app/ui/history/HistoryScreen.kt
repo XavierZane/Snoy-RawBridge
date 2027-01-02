@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.rawbridge.backend.history.ExportAction
 
 @Composable
 internal fun HistoryScreen(
@@ -58,7 +59,7 @@ internal fun HistoryScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                SectionHeader(title = "\u5bfc\u5165\u8bb0\u5f55")
+                SectionHeader(title = "\u5bfc\u51fa\u8bb0\u5f55")
             }
 
             item {
@@ -119,7 +120,7 @@ internal fun HistoryScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = if (uiState.historyRecords.isEmpty()) "暂无导入记录" else "没有符合筛选条件的记录",
+                                text = if (uiState.historyRecords.isEmpty()) "暂无导出记录" else "没有符合筛选条件的记录",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -155,6 +156,11 @@ private fun HistoryRecordCard(
     expanded: Boolean,
     onClick: () -> Unit,
 ) {
+    val action = when (record.action) {
+        ExportAction.Export -> "导出"
+        ExportAction.Save -> "保存"
+        ExportAction.SaveAndShare -> "保存并分享"
+    }
     SurfaceCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -179,7 +185,7 @@ private fun HistoryRecordCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${record.fileType.label} / ${record.sizeLabel} / ${record.transferredAt.format(fullFormatter)}",
+                        text = "$action · ${record.fileType.label} · ${record.sizeLabel} · ${record.transferredAt.format(fullFormatter)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -200,6 +206,13 @@ private fun HistoryRecordCard(
                 HorizontalDivider()
                 if (record.savedPath.isNotBlank()) {
                     ValueRow(label = "保存路径", value = record.savedPath, icon = Icons.Outlined.FolderOpen)
+                }
+                if (record.action == ExportAction.SaveAndShare && record.status == TransferResultStatus.Success) {
+                    Text(
+                        "原片已保存到手机。发送结果请在接收应用中查看。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 record.message?.let {
                     ValueRow(label = "失败原因", value = it, icon = Icons.Outlined.ErrorOutline)

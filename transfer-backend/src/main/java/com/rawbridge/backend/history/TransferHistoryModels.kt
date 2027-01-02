@@ -13,6 +13,8 @@ enum class TransferRecordStatus {
     Failed,
 }
 
+enum class ExportAction { Export, Save, SaveAndShare }
+
 data class TransferSession(
     val sessionId: String,
     val protocolLabel: String = "USB MTP",
@@ -38,4 +40,5 @@ data class TransferFileRecord(
     val savedPath: String?,
     val errorMessage: String? = null,
     val receivedAtEpochMillis: Long,
+    val action: ExportAction = ExportAction.Export,
 )

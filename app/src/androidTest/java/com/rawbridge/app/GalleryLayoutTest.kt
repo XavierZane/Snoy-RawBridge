@@ -12,6 +12,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import com.rawbridge.backend.history.ExportAction
 import java.time.LocalDateTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -33,7 +34,9 @@ class GalleryLayoutTest {
             if (ready(nodes)) return nodes
             SystemClock.sleep(60)
         } while (SystemClock.uptimeMillis() < deadline)
-        error("Timed out waiting for $description")
+        val labels = nodes.filter { it.packageName == InstrumentationRegistry.getInstrumentation().targetContext.packageName }
+            .mapNotNull { it.contentDescription }.take(8)
+        error("Timed out waiting for $description, visible controls $labels")
     }
 
     private fun click(node: AccessibilityNodeInfo) {
@@ -107,6 +110,7 @@ class GalleryLayoutTest {
             }
             val status = awaitNodes("USB MTP") { nodes -> nodes.any { it.text?.toString() == "USB MTP" } }
             val protocol = status.first { it.text?.toString() == "USB MTP" }
+            assertTrue(status.any { it.text?.toString() == "打开文件夹" })
             assertTrue(generateSequence(protocol) { it.parent }.none { it.isClickable })
             val button = "清除本机缓存"
             val nodes = awaitNodes(button) { nodes ->
@@ -128,6 +132,7 @@ class GalleryLayoutTest {
             thumbnailUri = "android.resource://android/${android.R.drawable.ic_menu_gallery}",
         )
         var toggles = 0
+        val requests = mutableListOf<Pair<String, ExportAction>>()
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.setContent {
@@ -135,6 +140,8 @@ class GalleryLayoutTest {
                     MaterialTheme {
                         HomeScreen(
                             uiState = RawBridgeUiState(captureLibrary = listOf(photo), isMultiSelectMode = selecting),
+                            onExportPhoto = { id, action -> requests.add(id to action) },
+                            onClearExport = {}, onShareHandled = {},
                             onRunTransfer = { error("Do not import") }, onVisibleCaptures = {}, onColumnsChanged = {},
                             onStopTransfer = {}, onCaptureFilterSelected = {}, onFocusedCaptureChanged = {},
                             onCaptureSelectionToggled = { toggles++ }, onSelectVisibleCaptures = {},
@@ -147,11 +154,23 @@ class GalleryLayoutTest {
                 val nodes = awaitNodes(label) { all -> all.any { it.contentDescription?.contains(label) == true } }
                 click(nodes.first { it.contentDescription?.contains(label) == true })
             }
+            val gallery = awaitNodes("initial gallery") { all -> all.any { it.contentDescription?.contains("进入多选") == true } }
+            assertTrue(gallery.none { it.text?.toString() == "导出所选" })
             tap("DSC1.ARW，")
             tap("放大缩略图")
             tap("还原大小")
+            click(awaitNodes("save original") { all ->
+                all.any { it.text?.toString() == "保存" }
+            }.first { it.text?.toString() == "保存" })
+            click(awaitNodes("share original") { all ->
+                all.any { it.text?.toString() == "保存并分享原片" }
+            }.first { it.text?.toString() == "保存并分享原片" })
+            scenario.onActivity {
+                assertEquals(listOf(photo.id to ExportAction.Save, photo.id to ExportAction.SaveAndShare), requests)
+            }
             tap("关闭预览")
             tap("进入多选")
+            awaitNodes("batch export") { all -> all.any { it.text?.toString() == "导出所选" } }
             awaitNodes("multi selection") { all -> all.any { it.contentDescription?.contains("完成多选") == true } }
             tap("DSC1.ARW，")
             scenario.onActivity { assertEquals(1, toggles) }
@@ -173,6 +192,7 @@ class GalleryLayoutTest {
                     }
                     MaterialTheme {
                         HomeScreen(
+                            onExportPhoto = { _, _ -> }, onClearExport = {}, onShareHandled = {},
                             uiState = state, onRunTransfer = { error("Unexpected import") }, onVisibleCaptures = {},
                             onColumnsChanged = {}, onStopTransfer = {}, onFocusedCaptureChanged = {},
                             onCaptureFilterSelected = { state = state.withGallerySelection(filter = it) },
@@ -203,13 +223,16 @@ class GalleryLayoutTest {
             tap("已选 2 张")
             expectTiles(2)
             tap("完成多选")
-            awaitNodes("selection retained") { nodes -> nodes.any { it.contentDescription?.contains("进入多选") == true } }
+            awaitNodes("selection retained") { nodes ->
+                nodes.any { it.contentDescription?.contains("进入多选") == true } &&
+                    nodes.none { it.text?.toString() == "导出所选" }
+            }
             expectTiles(2)
+            tap("进入多选")
             tap("已选 2 张")
             expectTiles(4)
             tap("已选 2 张")
             expectTiles(2)
-            tap("进入多选")
             awaitNodes("selection editing") { nodes -> nodes.any { it.contentDescription?.contains("完成多选") == true } }
             tap("DSC0.ARW")
             expectTiles(1)
@@ -236,6 +259,7 @@ class GalleryLayoutTest {
                     }
                     MaterialTheme {
                         HomeScreen(
+                            onExportPhoto = { _, _ -> }, onClearExport = {}, onShareHandled = {},
                             uiState = state, onRunTransfer = {}, onVisibleCaptures = {},
                             onColumnsChanged = { state = state.copy(galleryColumns = it) },
                             onStopTransfer = {}, onCaptureFilterSelected = {}, onFocusedCaptureChanged = {},

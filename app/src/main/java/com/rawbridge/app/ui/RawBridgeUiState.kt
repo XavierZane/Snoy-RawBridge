@@ -5,11 +5,11 @@ import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.ui.graphics.vector.ImageVector
+import com.rawbridge.backend.ExportedOriginal
+import com.rawbridge.backend.history.ExportAction
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-
-private fun currentArchiveDate(): String = LocalDateTime.now().toLocalDate().toString()
 
 internal fun List<CapturePreviewItem>.filteredBy(
     filter: CapturePickerFilter,
@@ -61,6 +61,8 @@ data class RawBridgeUiState(
     val setupDestination: SetupDestination = SetupDestination.Main,
     val isMultiSelectMode: Boolean = false,
     val config: ConnectionConfig = ConnectionConfig(),
+    val exportRoot: String = config.saveDirectory,
+    val photoExports: Map<String, PhotoExport> = emptyMap(),
     val previewCacheBytes: Long? = null,
     val clearingPreviewCache: Boolean = false,
     val serviceState: ReceiverServiceState = ReceiverServiceState.Stopped,
@@ -144,12 +146,16 @@ data class ConnectionConfig(
     val clearPreviewCacheOnDisconnect: Boolean = false,
 )
 
-internal val ConnectionConfig.destinationSummary: String
-    get() = if (autoCreateDateFolder) {
-        "$saveDirectory/${currentArchiveDate()}"
-    } else {
-        saveDirectory
-    }
+data class PhotoExport(
+    val captureId: String,
+    val action: ExportAction,
+    val saved: ExportedOriginal? = null,
+    val sharePending: Boolean = false,
+    val error: String? = null,
+) {
+    val saving: Boolean get() = saved == null && error == null
+    val busy: Boolean get() = saving || sharePending
+}
 
 data class CapturePreviewItem(
     val id: String,
@@ -175,7 +181,7 @@ data class CapturePreviewItem(
 
     fun badgeText(selected: Boolean): String? {
         return when {
-            transferState == TransferItemStatus.Receiving -> "\u5bfc\u5165\u4e2d"
+            transferState == TransferItemStatus.Receiving -> "\u5bfc\u51fa\u4e2d"
             transferState == TransferItemStatus.Pending -> "\u6392\u961f"
             transferState == TransferItemStatus.Success -> "\u5b8c\u6210"
             transferState == TransferItemStatus.Failed -> "\u5931\u8d25"
@@ -221,6 +227,7 @@ data class TransferHistoryRecord(
     val savedPath: String,
     val transferredAt: LocalDateTime,
     val message: String? = null,
+    val action: ExportAction = ExportAction.Export,
 )
 
 data class UsbDebugLogLine(
@@ -238,7 +245,7 @@ enum class RawBridgeScreen(
 ) {
     Home("\u4e3b\u9875", "\u56fe\u5e93", Icons.Outlined.Home),
     Setup("\u914d\u7f6e", "USB \u8fde\u63a5", Icons.Outlined.Settings),
-    History("\u8bb0\u5f55", "\u5bfc\u5165\u5386\u53f2", Icons.Outlined.History),
+    History("\u8bb0\u5f55", "\u5bfc\u51fa\u5386\u53f2", Icons.Outlined.History),
 }
 
 enum class SetupDestination {
@@ -250,7 +257,7 @@ enum class SetupDestination {
 enum class ReceiverServiceState(val label: String) {
     Stopped("\u672a\u8fde\u63a5"),
     Ready("\u5df2\u5c31\u7eea"),
-    Receiving("\u5bfc\u5165\u4e2d"),
+    Receiving("\u5bfc\u51fa\u4e2d"),
 }
 
 enum class CapturePickerFilter(val label: String) {

@@ -22,5 +22,7 @@ interface TransferHistoryRepository {
 
     suspend fun recordProgress(session: TransferSession, record: TransferFileRecord)
 
+    suspend fun markShareRequested(sessionId: String)
+
     suspend fun clearAll()
 }

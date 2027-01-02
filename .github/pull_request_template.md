@@ -18,7 +18,7 @@
 - [ ] USB session / permissions
 - [ ] Gallery filters, selection, and zoom
 - [ ] Thumbnail orientation and cache
-- [ ] Import pipeline
+- [ ] Export pipeline
 - [ ] Storage / MediaStore
 
 ## Notes

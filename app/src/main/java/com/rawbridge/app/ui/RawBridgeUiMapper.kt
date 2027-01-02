@@ -115,7 +115,7 @@ internal fun buildConnectionCheckState(
         hasCatalog || runtimeState.status == ReceiverServiceStatus.Ready ||
             runtimeState.status == ReceiverServiceStatus.Receiving -> ConnectionCheckState.Result(
             success = true,
-            message = "USB 会话已就绪，可浏览并按需导入。",
+            message = "USB 会话已就绪，可浏览并按需导出。",
         )
         else -> current
     }
@@ -124,6 +124,7 @@ internal fun buildConnectionCheckState(
 internal fun TransferFileRecord.toUiModel(): TransferHistoryRecord {
     return TransferHistoryRecord(
         id = recordId,
+        action = action,
         fileName = savedFileName.ifBlank { originalFileName },
         fileType = fileType.toUiFileType(),
         sizeLabel = formatBytes(sizeBytes),
@@ -217,7 +218,7 @@ private fun ReceiverRuntimeState.currentFileNameHint(): String? {
     if (status != ReceiverServiceStatus.Receiving) {
         return null
     }
-    val prefix = "正在导入 "
+    val prefix = "正在导出 "
     return if (message.startsWith(prefix) && message.length > prefix.length) {
         message.removePrefix(prefix)
     } else {

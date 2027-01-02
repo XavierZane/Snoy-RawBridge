@@ -34,6 +34,14 @@ interface TransferHistoryDao {
     @Insert
     suspend fun insertRecord(entity: TransferFileRecordEntity)
 
+    @Query(
+        """
+        UPDATE transfer_file_record SET export_action = 'SaveAndShare'
+        WHERE session_id = :sessionId AND export_action = 'Save' AND status = 'Success'
+        """,
+    )
+    suspend fun markShareRequested(sessionId: String)
+
     @Transaction
     suspend fun recordProgress(session: TransferSessionEntity, record: TransferFileRecordEntity) {
         require(record.sessionId == session.sessionId)

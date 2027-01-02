@@ -1,5 +1,6 @@
 package com.rawbridge.backend.history.db
 
+import androidx.room.AutoMigration
 import androidx.room.Database
 import androidx.room.RoomDatabase
 
@@ -8,7 +9,8 @@ import androidx.room.RoomDatabase
         TransferSessionEntity::class,
         TransferFileRecordEntity::class,
     ],
-    version = 1,
+    version = 2,
+    autoMigrations = [AutoMigration(from = 1, to = 2)],
     exportSchema = true,
 )
 abstract class TransferDatabase : RoomDatabase() {

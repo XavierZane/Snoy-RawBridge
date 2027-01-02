@@ -7,12 +7,15 @@ import com.rawbridge.backend.TransferBackend
 import com.rawbridge.backend.config.ReceiverSettings
 import com.rawbridge.backend.debug.UsbDebugLogLevel
 import com.rawbridge.backend.debug.UsbDebugLogger
+import com.rawbridge.backend.history.ExportAction
 import com.rawbridge.backend.history.TransferFileRecord
 import com.rawbridge.backend.history.TransferSession
 import com.rawbridge.backend.platform.UsbConnectionSnapshot
 import com.rawbridge.backend.platform.usb.UsbCameraCatalogItem
 import com.rawbridge.backend.runtime.ReceiverRuntimeState
 import com.rawbridge.backend.runtime.ReceiverServiceStatus
+import com.rawbridge.backend.storage.StoragePolicyPlanner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -142,7 +145,7 @@ class RawBridgeViewModel(
             )
             maybeAutoManageUsbSession(transferBackend.usbConnectionMonitor.current())
             syncUiFromBackend(
-                snackbarMessage = "配置已保存，可以返回主页开始导入。",
+                snackbarMessage = "配置已保存，可以返回主页开始导出。",
                 forceScreen = RawBridgeScreen.Home,
                 onboardingCompleted = true,
             )
@@ -186,7 +189,7 @@ class RawBridgeViewModel(
         val state = _uiState.value
         if (state.serviceState == ReceiverServiceState.Receiving) {
             _uiState.update {
-                it.copy(snackbarMessage = "当前正在导入，请等待本轮完成后再重新扫描。")
+                it.copy(snackbarMessage = "当前正在导出，请等待本轮完成后再重新扫描。")
             }
             return
         }
@@ -213,7 +216,7 @@ class RawBridgeViewModel(
             _uiState.update {
                 it.copy(
                     currentScreen = RawBridgeScreen.Setup,
-                    snackbarMessage = "请先保存 USB 导入参数，再启动会话。",
+                    snackbarMessage = "请先保存 USB 导出参数，再启动会话。",
                 )
             }
             return
@@ -300,11 +303,62 @@ class RawBridgeViewModel(
         persistUiPreferencesFromState()
     }
 
+    fun exportPhoto(captureId: String, action: ExportAction) {
+        val state = _uiState.value
+        val previous = state.photoExports[captureId]
+        if (state.photoExports.values.any { it.busy } || captureId !in catalogIds) return
+        if (previous?.saved != null) {
+            if (action == ExportAction.SaveAndShare) {
+                _uiState.update { it.withPhotoExport(previous.copy(sharePending = true)) }
+            }
+            return
+        }
+        val request = PhotoExport(captureId, action)
+        if (state.activeTransfer != null || pendingImportSelection != null) {
+            _uiState.update { it.withPhotoExport(request.copy(error = "已有导出任务，请稍后重试")) }
+            return
+        }
+        _uiState.update { it.withPhotoExport(request) }
+        viewModelScope.launch {
+            val result = try {
+                request.copy(
+                    saved = transferBackend.runtimeController.exportOriginal(captureId, action),
+                    sharePending = action == ExportAction.SaveAndShare,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                request.copy(error = error.message ?: "原片保存失败，请检查连接和手机空间")
+            }
+            _uiState.update { if (it.photoExports[captureId] === request) it.withPhotoExport(result) else it }
+        }
+    }
+
+    fun shareHandled() {
+        val export = _uiState.value.photoExports.values.firstOrNull { it.sharePending } ?: return
+        val saved = export.saved ?: return
+        _uiState.update { it.withPhotoExport(export.copy(action = ExportAction.SaveAndShare, sharePending = false)) }
+        // Sharing a copy saved during this preview must not count as another file export.
+        if (export.action == ExportAction.Save) {
+            viewModelScope.launch {
+                transferBackend.historyRepository.markShareRequested(saved.sessionId)
+            }
+        }
+    }
+
+    private fun RawBridgeUiState.withPhotoExport(export: PhotoExport) =
+        copy(photoExports = photoExports + (export.captureId to export))
+
+    fun clearPhotoExport(captureId: String? = null) {
+        _uiState.update { it.copy(photoExports = if (captureId == null) emptyMap() else it.photoExports - captureId) }
+    }
+
     fun runImportSelected() {
         val state = _uiState.value
+        if (!state.isMultiSelectMode || state.activeTransfer != null) return
         if (state.selectedCaptureIds.isEmpty()) {
             _uiState.update {
-                it.copy(snackbarMessage = "先从图库中选中要导入的 RAW 或 JPEG。")
+                it.copy(snackbarMessage = "先从图库中选中要导出的 RAW 或 JPEG。")
             }
             return
         }
@@ -314,7 +368,7 @@ class RawBridgeViewModel(
                 pendingImportSelection = state.selectedCaptureIds.toList()
                 startReceiver()
                 _uiState.update {
-                    it.copy(snackbarMessage = "正在建立 USB 会话，就绪后会自动开始导入。")
+                    it.copy(snackbarMessage = "正在建立 USB 会话，就绪后会自动开始导出。")
                 }
             }
 
@@ -322,12 +376,12 @@ class RawBridgeViewModel(
                 pendingImportSelection = null
                 transferBackend.runtimeController.importSelected(state.selectedCaptureIds.toList())
                 _uiState.update {
-                    it.copy(snackbarMessage = "正在开始导出所选图片…")
+                    it.copy(snackbarMessage = "正在导出所选图片…")
                 }
             }
 
             ReceiverServiceState.Receiving -> _uiState.update {
-                it.copy(snackbarMessage = "当前已有导入进行中，请等待本轮完成。")
+                it.copy(snackbarMessage = "当前已有导出进行中，请等待本轮完成。")
             }
         }
     }
@@ -348,7 +402,7 @@ class RawBridgeViewModel(
             transferBackend.historyRepository.clearAll()
             latestHistoryRecords = emptyList()
             latestSessions = emptyList()
-            syncUiFromBackend(snackbarMessage = "导入历史已清空。")
+            syncUiFromBackend(snackbarMessage = "导出历史已清空。")
             _uiState.update { it.copy(expandedRecordId = null) }
         }
     }
@@ -366,7 +420,8 @@ class RawBridgeViewModel(
             // This ViewModel is the sole writer. Replaying each asynchronous save here
             // could overwrite newer taps when the user selects several photos quickly.
             val initial = latestUiPreferences
-            val restored = uiPreferencesRepository.current()
+            // Keep the selection across launches, but enter editing only on an explicit tap.
+            val restored = uiPreferencesRepository.current().copy(isMultiSelectMode = false)
             if (latestUiPreferences !== initial) return@launch
             latestUiPreferences = restored
             syncUiFromBackend()
@@ -378,6 +433,7 @@ class RawBridgeViewModel(
             transferBackend.usbConnectionMonitor.snapshots.collect { snapshot ->
                 maybeEmitConnectionNotice(snapshot)
                 if (!snapshot.isReadyToBrowse) {
+                    clearPhotoExport()
                     pendingImportSelection = null
                     if (latestUiPreferences.selectedCaptureIds.isNotEmpty() || latestUiPreferences.isMultiSelectMode) {
                         persistUiPreferences(
@@ -517,6 +573,9 @@ class RawBridgeViewModel(
                 if (catalog !== transferBackend.usbImportSessionEngine.catalog.value) return@collect
                 cache = nextCache
                 catalogIds = nextCache.keys
+                if (_uiState.value.photoExports.keys.any { it !in catalogIds }) {
+                    _uiState.update { it.copy(photoExports = it.photoExports.filterKeys { id -> id in catalogIds }) }
+                }
                 latestCatalog = mapped
                 trimPersistedSelectionToCatalog()
                 runPendingImportIfNeeded()
@@ -573,6 +632,7 @@ class RawBridgeViewModel(
                 galleryColumns = latestUiPreferences.galleryColumns,
                 currentScreen = forceScreen ?: state.currentScreen,
                 config = nextConfig,
+                exportRoot = StoragePolicyPlanner.normalizeSaveRoot(latestSettings.saveRoot),
                 serviceState = latestRuntimeState.toUiState(),
                 connectionCheckState = buildConnectionCheckState(
                     current = state.connectionCheckState,
@@ -690,7 +750,7 @@ class RawBridgeViewModel(
 
         if (validPending.isEmpty()) {
             _uiState.update {
-                it.copy(snackbarMessage = "相机图库已刷新，但待导入文件已经不存在。")
+                it.copy(snackbarMessage = "相机图库已刷新，但待导出文件已经不存在。")
             }
             return
         }

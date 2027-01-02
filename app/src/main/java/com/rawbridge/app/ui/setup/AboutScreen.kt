@@ -229,7 +229,7 @@ internal const val RawBridgeGithubUrl = "https://github.com/XavierZane/Snoy-RawB
 internal const val RawBridgeDocsUrl =
     "https://github.com/XavierZane/Snoy-RawBridge/blob/main/%E4%BD%BF%E7%94%A8%E6%96%87%E6%A1%A3.md"
 internal const val RawBridgeShareText =
-    "Sony RAWBridge：一款面向索尼相机的 Android RAW / JPEG 按需导入工具。作者 GitHub：https://github.com/XavierZane/Snoy-RawBridge"
+    "Sony RAWBridge：一款面向索尼相机的 Android RAW / JPEG 按需导出工具。作者 GitHub：https://github.com/XavierZane/Snoy-RawBridge"
 
 internal fun deviceModelLabel(): String {
     val manufacturer = Build.MANUFACTURER?.trim().orEmpty()

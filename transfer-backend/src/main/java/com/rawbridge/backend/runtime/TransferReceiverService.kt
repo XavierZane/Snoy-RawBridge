@@ -1,16 +1,21 @@
 package com.rawbridge.backend.runtime
 
+import android.app.Activity.RESULT_CANCELED
+import android.app.Activity.RESULT_OK
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import android.os.IBinder
+import android.os.ResultReceiver
+import androidx.core.content.IntentCompat
 import androidx.core.app.NotificationCompat
 import com.rawbridge.backend.TransferBackendGraph
-import com.rawbridge.backend.config.ReceiverSettings
 import com.rawbridge.backend.debug.UsbDebugLogger
+import com.rawbridge.backend.history.ExportAction
 import com.rawbridge.backend.history.SessionLifecycleStatus
 import com.rawbridge.backend.platform.MTP_MODE
 import com.rawbridge.backend.platform.UsbConnectionSnapshot
@@ -27,6 +32,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class TransferReceiverService : Service() {
@@ -39,7 +45,6 @@ class TransferReceiverService : Service() {
     private var usbSnapshotJob: Job? = null
 
     private var stopping = false
-    private var activeSettings: ReceiverSettings? = null
     private var sessionTracker: TransferSessionTracker? = null
     private var pendingImportCaptureIds: List<String>? = null
     private var pendingStoppedRuntimeState: ReceiverRuntimeState? = null
@@ -58,6 +63,12 @@ class TransferReceiverService : Service() {
             ActionStop -> stopReceiver()
             ActionStart -> startReceiver()
             ActionRefreshCatalog -> refreshCatalog()
+            ActionExportOriginal -> {
+                val reply = IntentCompat.getParcelableExtra(intent, ExtraReply, ResultReceiver::class.java)
+                val id = intent.getStringExtra(ExtraCaptureId)
+                val action = if (intent.getBooleanExtra(ExtraShare, false)) ExportAction.SaveAndShare else ExportAction.Save
+                if (reply != null && id != null) exportOriginal(id, action, reply)
+            }
             ActionImportSelected -> importSelected(
                 intent.getStringArrayExtra(ExtraCaptureIds).orEmpty().toList(),
             )
@@ -282,7 +293,6 @@ class TransferReceiverService : Service() {
         }
 
         val settings = graph.settingsRepository.current()
-        activeSettings = settings
 
         val startingState = ReceiverRuntimeState(
             status = ReceiverServiceStatus.Starting,
@@ -362,13 +372,46 @@ class TransferReceiverService : Service() {
             DebugTag,
             "consumePendingImportIfReady importIds=${importIds.joinToString(prefix = "[", postfix = "]")}",
         )
-        val settings = activeSettings ?: graph.settingsRepository.current()
-        if (stopping || sessionTracker != null) return
-        val tracker = TransferSessionTracker(settings = settings).apply { startBatch(importIds.size) }
+        runImportBatch(importIds)
+    }
+
+    private fun exportOriginal(captureId: String, action: ExportAction, reply: ResultReceiver) {
+        serviceScope.launch {
+            val result = Bundle()
+            try {
+                val engine = graph.usbImportSessionEngine
+                val state = engine.state.first { it !is UsbImportSessionState.Starting }
+                check(state !is UsbImportSessionState.Importing && pendingImportCaptureIds == null) {
+                    "正在导出其他照片，请稍后重试"
+                }
+                check(state is UsbImportSessionState.Ready && engine.catalog.value.any { it.id == captureId }) {
+                    "照片不可用，请检查相机连接"
+                }
+                val batch = runImportBatch(listOf(captureId), action) ?: error("导出已中断，请重试")
+                val uri = batch.lastSavedUri ?: error(batch.runningSession().lastErrorMessage ?: "原片保存失败")
+                result.putString(Intent.EXTRA_STREAM, uri)
+                result.putString(ExtraSessionId, batch.sessionId)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                result.putString(Intent.EXTRA_TEXT, error.message ?: "无法导出原片")
+            } finally {
+                reply.send(if (result.containsKey(Intent.EXTRA_STREAM)) RESULT_OK else RESULT_CANCELED, result)
+            }
+        }
+    }
+
+    private suspend fun runImportBatch(
+        importIds: List<String>,
+        action: ExportAction = ExportAction.Export,
+    ): TransferSessionTracker? {
+        // The user may have changed the destination since connecting the camera.
+        val settings = graph.settingsRepository.current()
+        if (stopping || sessionTracker != null) return null
+        val tracker = TransferSessionTracker(settings = settings, action = action).apply { startBatch(importIds.size) }
         sessionTracker = tracker
         try {
             graph.historyRepository.upsertSession(tracker.runningSession())
-            if (stopping) return
+            if (stopping) return null
             graph.usbImportSessionEngine.importSelected(importIds) { event, checkActive ->
                 val record = when (event) {
                     is UsbImportSessionEvent.FileImportFailed -> tracker.recordFailure(event)
@@ -379,8 +422,9 @@ class TransferReceiverService : Service() {
             if (!stopping && tracker === sessionTracker) {
                 if (tracker.completedCount() == importIds.size) {
                     finalizeActiveSession(SessionLifecycleStatus.Completed)
+                    return tracker
                 } else {
-                    finalizeActiveSession(SessionLifecycleStatus.Failed, "导入未完成")
+                    finalizeActiveSession(SessionLifecycleStatus.Failed, "导出未完成")
                 }
             }
         } catch (error: Exception) {
@@ -388,6 +432,7 @@ class TransferReceiverService : Service() {
             UsbDebugLogger.e(DebugTag, "import batch failed", error)
             if (!stopping) finalizeActiveSession(SessionLifecycleStatus.Failed, error.message)
         }
+        return null
     }
 
     private suspend fun persistImportedFile(
@@ -480,7 +525,7 @@ class TransferReceiverService : Service() {
             "RAWBridge USB",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "\u663e\u793a USB \u6d4f\u89c8\u4e0e\u5bfc\u5165\u4f1a\u8bdd\u72b6\u6001\u3002"
+            description = "\u663e\u793a USB \u6d4f\u89c8\u4e0e\u5bfc\u51fa\u4f1a\u8bdd\u72b6\u6001\u3002"
         }
         manager.createNotificationChannel(channel)
     }
@@ -506,7 +551,7 @@ class TransferReceiverService : Service() {
                 connectedDeviceName = deviceName,
                 usbModeLabel = usbModeLabel,
                 totalCountHint = lockedTotalCount,
-                message = "\u76f8\u673a\u5df2\u8fde\u63a5\uff0c\u53ef\u6d4f\u89c8\u5e76\u6309\u9700\u5bfc\u5165\u3002",
+                message = "\u76f8\u673a\u5df2\u8fde\u63a5\uff0c\u53ef\u6d4f\u89c8\u5e76\u6309\u9700\u5bfc\u51fa\u3002",
             )
 
             is UsbImportSessionState.Importing -> ReceiverRuntimeState(
@@ -516,7 +561,7 @@ class TransferReceiverService : Service() {
                 currentCaptureId = captureId,
                 currentIndex = currentIndex,
                 totalCountHint = lockedTotalCount.coerceAtLeast(totalCount),
-                message = "\u6b63\u5728\u5bfc\u5165 $currentFileName",
+                message = "\u6b63\u5728\u5bfc\u51fa $currentFileName",
             )
 
             is UsbImportSessionState.Error -> ReceiverRuntimeState(
@@ -580,6 +625,22 @@ class TransferReceiverService : Service() {
         private const val ActionRefreshCatalog = "com.rawbridge.backend.action.REFRESH_CATALOG"
         private const val ActionImportSelected = "com.rawbridge.backend.action.IMPORT_SELECTED"
         private const val ExtraCaptureIds = "capture_ids"
+        private const val ActionExportOriginal = "com.rawbridge.backend.action.EXPORT_ORIGINAL"
+        private const val ExtraShare = "share"
+        internal const val ExtraSessionId = "session_id"
+        private const val ExtraCaptureId = "capture_id"
+        private const val ExtraReply = "reply"
+
+        internal fun exportOriginalIntent(
+            context: Context,
+            captureId: String,
+            action: ExportAction,
+            reply: ResultReceiver,
+        ): Intent = Intent(context, TransferReceiverService::class.java)
+                .setAction(ActionExportOriginal)
+                .putExtra(ExtraShare, action == ExportAction.SaveAndShare)
+                .putExtra(ExtraCaptureId, captureId)
+                .putExtra(ExtraReply, reply)
 
         fun startIntent(context: Context): Intent {
             return Intent(context, TransferReceiverService::class.java).setAction(ActionStart)
